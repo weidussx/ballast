@@ -18,7 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
-	"ballast.io/ballast/internal/envtestutil"
+	"github.com/weidussx/ballast/internal/envtestutil"
 )
 
 const gate = "ballast.io/capacity"

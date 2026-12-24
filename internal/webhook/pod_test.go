@@ -17,8 +17,8 @@ import (
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	"ballast.io/ballast/internal/metrics"
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/metrics"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 func owner(kind, apiVersion string, controller bool) metav1.OwnerReference {

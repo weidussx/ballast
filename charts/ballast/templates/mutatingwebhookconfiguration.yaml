@@ -1,6 +1,8 @@
 {{- /*
-caBundle is intentionally absent: the controller generates a self-signed CA into
-the cert Secret and patches clientConfig.caBundle on start and every 30 s.
+caBundle is intentionally absent: in self-managed TLS mode the controller
+generates a self-signed CA into the cert Secret and patches clientConfig.caBundle
+on start and every 30 s; in external TLS mode an external tool (such as
+cert-manager via webhook.tls.webhookAnnotations) injects caBundle.
 Argo CD needs ignoreDifferences on /webhooks/0/clientConfig/caBundle.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
@@ -9,6 +11,10 @@ metadata:
   name: {{ include "ballast.webhookConfigName" . }}
   labels:
     {{- include "ballast.labels" . | nindent 4 }}
+  {{- with (.Values.webhook.tls).webhookAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 webhooks:
   - name: pods.ballast.io
     admissionReviewVersions: ["v1"]
@@ -42,4 +48,4 @@ webhooks:
       - name: has-on-demand-annotation
         expression: "has(object.metadata.annotations) && 'ballast.io/on-demand' in object.metadata.annotations"
       - name: owned-by-replicaset
-        expression: "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, r.kind == 'ReplicaSet' && has(r.controller) && r.controller)"
+        expression: "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' && has(r.controller) && r.controller)"

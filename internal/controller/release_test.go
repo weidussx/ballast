@@ -12,8 +12,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 
-	"ballast.io/ballast/internal/metrics"
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/metrics"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 func TestReleaseOnDemand(t *testing.T) {

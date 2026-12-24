@@ -44,11 +44,12 @@ const (
 	KeyTLSKey  = corev1.TLSPrivateKeyKey
 )
 
-// Validity periods.
+// Validity periods and retry timing.
 const (
-	CAValidity      = 10 * 365 * 24 * time.Hour
-	ServingValidity = 365 * 24 * time.Hour
-	RenewBefore     = 90 * 24 * time.Hour
+	CAValidity          = 10 * 365 * 24 * time.Hour
+	ServingValidity     = 365 * 24 * time.Hour
+	RenewBefore         = 90 * 24 * time.Hour
+	initialRetryBackoff = 200 * time.Millisecond
 )
 
 // Manager maintains the Secret, the in-memory serving certificate and the
@@ -82,23 +83,43 @@ func (m *Manager) Loaded() bool { return m.current.Load() != nil }
 // NeedLeaderElection is false: every replica serves the webhook.
 func (m *Manager) NeedLeaderElection() bool { return false }
 
-// Start runs Sync now and then every Interval until ctx ends.
+// Start runs Sync now and then every Interval until ctx ends. On error it
+// retries with exponential backoff starting at initialRetryBackoff (capped at
+// Interval) so startup races and transient API errors recover quickly instead
+// of leaving a replica NotReady for a full Interval.
 func (m *Manager) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx).WithName("certs")
 	interval := m.Interval
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
-	t := time.NewTicker(interval)
-	defer t.Stop()
+	baseBackoff := min(initialRetryBackoff, interval)
+	retry := baseBackoff
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
+		var wait time.Duration
 		if err := m.Sync(ctx); err != nil {
-			log.Error(err, "certificate sync failed; will retry", "retryIn", interval)
+			wait = retry
+			log.Error(err, "certificate sync failed; will retry", "retryIn", wait)
+			retry = min(retry*2, interval)
+		} else {
+			wait = interval
+			retry = baseBackoff
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-t.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -154,14 +175,20 @@ func (m *Manager) ensureSecret(ctx context.Context) (material, error) {
 		}
 		if err := m.Writer.Create(ctx, &s); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				// Another replica won the race; use its Secret next round.
-				return material{}, fmt.Errorf("secret %s created concurrently by another replica: %w", key, err)
+				// Another replica won the race; immediately re-read its Secret
+				// so this replica loads the certificate without waiting for the
+				// next sync interval.
+				s = corev1.Secret{}
+				if getErr := m.Reader.Get(ctx, key, &s); getErr != nil {
+					return material{}, fmt.Errorf("read secret %s after concurrent create: %w", key, getErr)
+				}
+			} else {
+				return material{}, fmt.Errorf("create secret %s: %w", key, err)
 			}
-			return material{}, fmt.Errorf("create secret %s: %w", key, err)
+		} else {
+			return mat, nil
 		}
-		return mat, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return material{}, fmt.Errorf("read secret %s: %w", key, err)
 	}
 	// Ballast only ever writes an Opaque Secret. Any other type (for example
@@ -171,25 +198,78 @@ func (m *Manager) ensureSecret(ctx context.Context) (material, error) {
 		return material{}, fmt.Errorf("secret %s has type %q, want %q; delete it so Ballast can create its own", key, s.Type, corev1.SecretTypeOpaque)
 	}
 
+	now := m.now()
 	mat := material{caCert: s.Data[KeyCACert], caKey: s.Data[KeyCAKey], tlsCert: s.Data[KeyTLSCert], tlsKey: s.Data[KeyTLSKey]}
 	ca, caErr := parseCA(mat)
+	var newMat material
 	switch {
-	case caErr != nil || m.now().Add(RenewBefore).After(ca.cert.NotAfter):
-		// Unusable or expiring CA: start over. Replicas pick up the new CA and
-		// the caBundle within one Interval; requests in between fail open.
-		ca = nil
-	case m.servingOK(mat):
-		return mat, nil
-	}
-	newMat, err := m.generate(ca)
-	if err != nil {
-		return material{}, err
+	case caErr != nil:
+		// Unusable CA: start over without retaining corrupt material.
+		newMat, err = m.generate(nil)
+		if err != nil {
+			return material{}, err
+		}
+	case now.Add(RenewBefore).After(ca.cert.NotAfter):
+		// Expiring (but parseable) CA: rotate with zero downtime by keeping
+		// still-unexpired previous CA certs after the new primary CA so
+		// existing replicas remain trusted in caBundle during rollover.
+		newMat, err = m.generate(nil)
+		if err != nil {
+			return material{}, err
+		}
+		if oldValid, _ := unexpiredCACerts(mat.caCert, now); len(oldValid) > 0 {
+			newMat.caCert = append(slices.Clone(newMat.caCert), oldValid...)
+		}
+	default:
+		cleanedCA, pruned := unexpiredCACerts(mat.caCert, now)
+		if m.servingOK(mat) {
+			if !pruned || len(cleanedCA) == 0 {
+				return mat, nil
+			}
+			// Drop expired trailing CA certificates left over from a prior rotation.
+			newMat = mat
+			newMat.caCert = cleanedCA
+		} else {
+			if len(cleanedCA) > 0 {
+				ca.pem = cleanedCA
+			}
+			newMat, err = m.generate(ca)
+			if err != nil {
+				return material{}, err
+			}
+		}
 	}
 	s.Data = newMat.data()
 	if err := m.Writer.Update(ctx, &s); err != nil {
 		return material{}, fmt.Errorf("update secret %s: %w", key, err)
 	}
 	return newMat, nil
+}
+
+// unexpiredCACerts extracts every parseable, unexpired CERTIFICATE PEM block
+// from bundle in order. pruned is true if any block was dropped.
+func unexpiredCACerts(bundle []byte, now time.Time) ([]byte, bool) {
+	var kept []byte
+	pruned := false
+	rest := bundle
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			pruned = true
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !now.Before(cert.NotAfter) {
+			pruned = true
+			continue
+		}
+		kept = append(kept, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+	}
+	return kept, pruned
 }
 
 func (mat material) data() map[string][]byte {
@@ -257,20 +337,29 @@ func (m *Manager) generate(ca *caPair) (material, error) {
 		if err != nil {
 			return material{}, err
 		}
+		sn, err := serial()
+		if err != nil {
+			return material{}, err
+		}
 		tmpl := &x509.Certificate{
-			SerialNumber:          serial(),
+			SerialNumber:          sn,
 			Subject:               pkix.Name{CommonName: "ballast-webhook-ca"},
 			NotBefore:             now.Add(-time.Hour),
 			NotAfter:              now.Add(CAValidity),
 			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
 			BasicConstraintsValid: true,
 			IsCA:                  true,
+			MaxPathLen:            0,
+			MaxPathLenZero:        true,
 		}
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 		if err != nil {
 			return material{}, fmt.Errorf("create CA: %w", err)
 		}
-		cert, _ := x509.ParseCertificate(der)
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return material{}, fmt.Errorf("parse CA: %w", err)
+		}
 		kder, err := x509.MarshalECPrivateKey(key)
 		if err != nil {
 			return material{}, err
@@ -283,12 +372,16 @@ func (m *Manager) generate(ca *caPair) (material, error) {
 	if err != nil {
 		return material{}, err
 	}
+	sn, err := serial()
+	if err != nil {
+		return material{}, err
+	}
 	notAfter := now.Add(ServingValidity)
 	if notAfter.After(ca.cert.NotAfter) {
 		notAfter = ca.cert.NotAfter
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: serial(),
+		SerialNumber: sn,
 		Subject:      pkix.Name{CommonName: fmt.Sprintf("%s.%s.svc", m.ServiceName, m.Namespace)},
 		DNSNames:     m.dnsNames(),
 		NotBefore:    now.Add(-time.Hour),
@@ -312,12 +405,14 @@ func (m *Manager) generate(ca *caPair) (material, error) {
 	}, nil
 }
 
-func serial() *big.Int {
-	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+// serial returns a random positive 127-bit X.509 serial number (>= 1 per RFC 5280).
+func serial() (*big.Int, error) {
+	max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))
+	n, err := rand.Int(rand.Reader, max)
 	if err != nil {
-		return big.NewInt(time.Now().UnixNano())
+		return nil, fmt.Errorf("generate certificate serial number: %w", err)
 	}
-	return n
+	return n.Add(n, big.NewInt(1)), nil
 }
 
 func (m *Manager) ensureCABundle(ctx context.Context, ca []byte) error {

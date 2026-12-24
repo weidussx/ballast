@@ -15,11 +15,17 @@ Image: {{ include "ballast.image" . }}
    # Webhook Service has endpoints
    kubectl -n {{ .Release.Namespace }} get endpointslices -l kubernetes.io/service-name={{ include "ballast.webhookServiceName" . }}
 
+{{- if eq (include "ballast.webhookTLSMode" .) "self-managed" }}
    # The controller has filled in the caBundle (non-zero length)
    kubectl get mutatingwebhookconfiguration {{ include "ballast.webhookConfigName" . }} -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | wc -c
 
    # Serving cert Secret, created by the controller (not by this chart)
    kubectl -n {{ .Release.Namespace }} get secret {{ include "ballast.certSecretName" . }}
+{{- else }}
+   # External TLS mode: verify the caBundle is injected and the TLS Secret exists
+   kubectl get mutatingwebhookconfiguration {{ include "ballast.webhookConfigName" . }} -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | wc -c
+   kubectl -n {{ .Release.Namespace }} get secret {{ include "ballast.externalTLSSecretName" . }}
+{{- end }}
 
 2. Opt a Deployment in
 

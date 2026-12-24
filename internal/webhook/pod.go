@@ -15,8 +15,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	"ballast.io/ballast/internal/metrics"
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/metrics"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 // Path is where the handler is served.

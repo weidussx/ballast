@@ -107,8 +107,14 @@ The webhook's other settings follow the same principle: `timeoutSeconds: 5`, `si
 
 ## Webhook certificate
 
-The chart doesn't ship a certificate and Ballast doesn't need cert-manager. The controller manages
-its own TLS:
+By default the chart doesn't ship a certificate and Ballast doesn't need cert-manager: the
+controller manages its own TLS (`webhook.tls.mode: self-managed`). Clusters that prefer to drop
+Ballast's `secrets` and `mutatingwebhookconfigurations` write RBAC can instead pass `--cert-dir`
+(chart `webhook.tls.mode: external` with `webhook.tls.secretName` and optional
+`webhook.tls.webhookAnnotations`, e.g. for cert-manager), in which case controller-runtime loads
+and watches `tls.crt`/`tls.key` from disk and Ballast does not start `certs.Manager`.
+
+In self-managed mode:
 
 | Item | Value |
 |---|---|
@@ -116,20 +122,20 @@ its own TLS:
 | Keys | ECDSA P-256 |
 | CA | Self-signed, CN `ballast-webhook-ca`, valid 10 years |
 | Serving certificate | Signed by that CA, valid 1 year, DNS names `ballast-webhook`, `ballast-webhook.<ns>`, `ballast-webhook.<ns>.svc` and `ballast-webhook.<ns>.svc.cluster.local` (from `--webhook-service-name`) |
-| Who does it | Every replica, not only the leader. The first replica to start creates the Secret; the others read it. |
+| Who does it | Every replica, not only the leader. The first replica to start creates the Secret; replicas that lose a concurrent `Create` immediately re-read the winning Secret, and transient sync failures retry with short exponential backoff. |
 | Reload | Every replica reads the Secret at start and every 30 s, and serves whatever it holds. |
-| Renewal | The serving certificate is reissued with the same CA when it's within 90 days of expiry or no longer matches the Service names. The CA is replaced when it's within 90 days of expiry or can't be parsed. |
+| Renewal | The serving certificate is reissued with the same CA when it's within 90 days of expiry or no longer matches the Service names. When the CA itself is within 90 days of expiry, Ballast generates a new CA and serving certificate while retaining the still-valid previous CA in `ca.crt` and `caBundle` until it expires (zero-downtime rollover). An unparseable CA is replaced from scratch. |
 | caBundle | Every replica writes the CA into MutatingWebhookConfiguration `ballast` (`--webhook-config-name`) at start and every 30 s, so a reset by Helm or Argo CD is repaired within 30 s |
 
-To rotate the CA, delete the Secret (or empty its `data`, which works without `create` permission)
+To force an immediate manual CA rotation, delete the Secret (or empty its `data`, which works without `create` permission)
 and restart the Deployment
 (`kubectl -n kube-system delete secret ballast-webhook-cert` then
 `kubectl -n kube-system rollout restart deployment/ballast`). Ballast creates a new CA and serving
 certificate and patches the caBundle. Without the restart the replicas pick up the new Secret on
-their next 30 s sync; the restart makes it immediate. Until the caBundle and every replica's serving
-certificate match again, webhook calls fail TLS verification and Pods are admitted ungated
-(fail-open), so expect up to about 30 s of unmanaged Pods. The automatic CA replacement 90 days
-before expiry goes through the same short window. See "Failure modes" in
+their next 30 s sync; the restart makes it immediate. Because manual deletion removes the old CA,
+expect up to about 30 s of fail-open unmanaged Pods until every replica serves the new certificate.
+By contrast, the automatic CA replacement 90 days before expiry keeps both the new and still-valid
+old CA in `caBundle` during rollover, avoiding TLS disruption. See "Failure modes" in
 [operations.md](operations.md).
 
 ## Patch strategy

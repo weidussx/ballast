@@ -19,7 +19,7 @@ ARG COMMIT=unknown
 
 LABEL org.opencontainers.image.title="ballast" \
       org.opencontainers.image.description="Keeps a floor of On-Demand Pods per Deployment on mixed Spot/On-Demand clusters" \
-      org.opencontainers.image.source="https://ballast.io/ballast" \
+      org.opencontainers.image.source="https://github.com/weidussx/ballast" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.base.name="gcr.io/distroless/static-debian13:nonroot"

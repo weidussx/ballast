@@ -5,7 +5,6 @@ package policy
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -128,7 +127,7 @@ func (f Floor) For(replicas int32) int32 {
 		return 0
 	}
 	if f.isPct {
-		return int32(math.Ceil(float64(replicas) * float64(f.percent) / 100))
+		return int32((int64(replicas)*int64(f.percent) + 99) / 100)
 	}
 	return min(f.count, replicas)
 }

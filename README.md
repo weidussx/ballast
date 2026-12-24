@@ -8,6 +8,24 @@ while the other 4 run on cheaper Spot nodes.
 It works with Karpenter and with EKS managed node groups, and runs as one Deployment in
 `kube-system`.
 
+## Why Ballast?
+
+Balancing FinOps against availability (SLA) on Kubernetes has a longstanding gap: running stateless
+services on Spot cuts compute spend, but preventing Spot interruptions from taking a service down
+requires a guaranteed minimum floor of On-Demand Pods inside a single Deployment. Existing options
+fall short:
+
+| Approach | Limitation |
+|---|---|
+| **Karpenter NodePool weights / Cluster Autoscaler node groups** | Operate at the cluster or node-pool level; they cannot express a per-service minimum floor such as "at least 2 Pods or 30% on On-Demand". |
+| **Splitting into two Deployments (On-Demand + Spot)** | Duplicates manifests, fragments HPA autoscaling, and doubles rollout and operational overhead. |
+| **`topologySpreadConstraints`** | Balances proportionally via `maxSkew`, cannot guarantee an absolute minimum floor, and cannot target Karpenter (`karpenter.sh/capacity-type`) and EKS managed node group (`eks.amazonaws.com/capacityType`) labels together. |
+| **Heavyweight workload suites (e.g. OpenKruise `WorkloadSpread`)** | Rely on custom CRDs and broader workload controllers, adding adoption and operational weight. |
+
+Ballast closes this gap directly on standard Deployments with **zero CRDs** and **zero application
+changes**—just two Pod template annotations—and **never evicts or restarts running Pods**, keeping
+adoption and day-2 operational overhead minimal.
+
 ## Opt in
 
 Add the annotations to `spec.template.metadata.annotations` (the Pod template, not the Deployment's
@@ -139,7 +157,7 @@ Ballast needs Kubernetes 1.31 or newer and runs in `kube-system`:
 
 ```sh
 helm upgrade --install ballast charts/ballast -n kube-system \
-  --set image.repository=ballast.io/ballast \
+  --set image.repository=ghcr.io/weidussx/ballast \
   --set image.tag=<tag>
 ```
 

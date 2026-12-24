@@ -20,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 type deploymentFixture struct {
@@ -786,4 +786,123 @@ func TestDeploymentReconcilerConcurrent(t *testing.T) {
 	if got := warningKeys(f.r); got != n {
 		t.Errorf("lastWarning entries = %d, want %d (one per Deployment)", got, n)
 	}
+}
+
+// Reproduces the informer cache-lag + 1-second CreationTimestamp race:
+// web-aaa is released to on-demand, then web-000 (same 1s timestamp, earlier
+// lexicographic name) arrives before the watch cache observes web-aaa's patch.
+// The recent-release tracker must prevent double-allocating the On-Demand floor.
+func TestDeploymentRecentReleasePreventsStaleCacheOverAllocation(t *testing.T) {
+	d := deployment("web", ptr[int32](2), map[string]string{policy.AnnotationOnDemand: "1"})
+	rs := replicaSet(d, "web-1", "1", t0)
+	webAAA := gatedPod(rs, "web-aaa", t0)
+	staleSnapshot := webAAA.DeepCopy()
+
+	staleCache := false
+	patchCalls := map[string]int{}
+	funcs := &interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if staleCache {
+				if pl, ok := list.(*corev1.PodList); ok {
+					for i := range pl.Items {
+						if pl.Items[i].Name == "web-aaa" {
+							pl.Items[i] = *staleSnapshot.DeepCopy()
+						}
+					}
+				}
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patchCalls[obj.GetName()]++
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}
+
+	now := t0
+	f := newDeploymentFixture(funcs, d, rs, webAAA)
+	f.r.Now = func() time.Time { return now }
+
+	// Pass 1: web-aaa is released as on-demand.
+	f.reconcile(t, "web")
+	checkReleasedOnDemand(t, getPod(t, f.c, "web-aaa"))
+
+	// Pass 2: web-000 is created in the same 1s bucket, while the watch cache
+	// still returns the stale gated copy of web-aaa.
+	if err := f.c.Create(context.Background(), gatedPod(rs, "web-000", t0)); err != nil {
+		t.Fatal(err)
+	}
+	staleCache = true
+	f.reconcile(t, "web")
+
+	checkReleasedOnDemand(t, getPod(t, f.c, "web-aaa"))
+	checkReleasedSpotPreferred(t, getPod(t, f.c, "web-000"))
+	if patchCalls["web-aaa"] != 1 {
+		t.Errorf("web-aaa patch count = %d, want 1 (should not re-patch a recently released Pod)", patchCalls["web-aaa"])
+	}
+
+	// Pass 3: once the cache catches up, entries for ungated Pods are deleted.
+	staleCache = false
+	f.reconcile(t, "web")
+	f.r.mu.Lock()
+	remaining := len(f.r.recentReleases)
+	f.r.mu.Unlock()
+	if remaining != 0 {
+		t.Errorf("recentReleases has %d entries after cache caught up, want 0", remaining)
+	}
+}
+
+// A non-conflict patch error on Pod #1 must not starve Pod #2 in the same
+// reconcile pass, and the error must still be returned so Pod #1 is retried.
+func TestDeploymentBatchReleaseContinuesAfterError(t *testing.T) {
+	t.Run("opted-in releasePlan", func(t *testing.T) {
+		d := deployment("web", ptr[int32](2), map[string]string{policy.AnnotationOnDemand: "1"})
+		rs := replicaSet(d, "web-1", "1", t0)
+		boom := errors.New("admission policy denied pod-1")
+		funcs := &interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetName() == "pod-1" {
+				return boom
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}}
+		f := newDeploymentFixture(funcs, d, rs,
+			gatedPod(rs, "pod-1", t0),
+			gatedPod(rs, "pod-2", t0.Add(time.Second)),
+		)
+		_, err := f.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "web"}})
+		if !errors.Is(err, boom) {
+			t.Fatalf("Reconcile err = %v, want wrapped %v", err, boom)
+		}
+		if !HasGate(getPod(t, f.c, "pod-1")) {
+			t.Error("pod-1 should remain gated after patch error")
+		}
+		checkReleasedSpotPreferred(t, getPod(t, f.c, "pod-2"))
+	})
+
+	t.Run("opted-out releaseAll", func(t *testing.T) {
+		d := deployment("web-out", ptr[int32](2), nil)
+		rs := replicaSet(d, "web-out-1", "1", t0)
+		boom := errors.New("transient error on pod-1")
+		funcs := &interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetName() == "pod-1" {
+				return boom
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}}
+		f := newDeploymentFixture(funcs, d, rs,
+			gatedPod(rs, "pod-1", t0),
+			gatedPod(rs, "pod-2", t0.Add(time.Second)),
+		)
+		_, err := f.r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "web-out"}})
+		if !errors.Is(err, boom) {
+			t.Fatalf("Reconcile err = %v, want wrapped %v", err, boom)
+		}
+		if !HasGate(getPod(t, f.c, "pod-1")) {
+			t.Error("pod-1 should remain gated after patch error")
+		}
+		assertReleasedNone(t, f.c, "pod-2")
+	})
 }

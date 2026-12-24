@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
       -trimpath \
       -buildvcs=false \
-      -ldflags "-s -w -X ballast.io/ballast/internal/version.Version=${VERSION} -X ballast.io/ballast/internal/version.Commit=${COMMIT}" \
+      -ldflags "-s -w -X github.com/weidussx/ballast/internal/version.Version=${VERSION} -X github.com/weidussx/ballast/internal/version.Commit=${COMMIT}" \
       -o /out/ballast \
       ./cmd/ballast
 
@@ -45,7 +45,7 @@ ARG COMMIT=unknown
 
 LABEL org.opencontainers.image.title="ballast" \
       org.opencontainers.image.description="Keeps a floor of On-Demand Pods per Deployment on mixed Spot/On-Demand clusters" \
-      org.opencontainers.image.source="https://ballast.io/ballast" \
+      org.opencontainers.image.source="https://github.com/weidussx/ballast" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.base.name="gcr.io/distroless/static-debian13:nonroot"

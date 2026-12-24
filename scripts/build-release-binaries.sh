@@ -39,7 +39,7 @@ done
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 dist_dir="${DIST_DIR:-$repo_root/dist}"
 arches="${RELEASE_ARCHES:-amd64 arm64}"
-version_pkg="ballast.io/ballast/internal/version"
+version_pkg="github.com/weidussx/ballast/internal/version"
 ldflags="-s -w -X ${version_pkg}.Version=${version} -X ${version_pkg}.Commit=${commit}"
 
 CGO_ENABLED=0

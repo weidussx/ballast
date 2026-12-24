@@ -22,11 +22,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	"ballast.io/ballast/internal/controller"
-	"ballast.io/ballast/internal/envtestutil"
-	"ballast.io/ballast/internal/leader"
-	"ballast.io/ballast/internal/policy"
-	ballastwebhook "ballast.io/ballast/internal/webhook"
+	"github.com/weidussx/ballast/internal/controller"
+	"github.com/weidussx/ballast/internal/envtestutil"
+	"github.com/weidussx/ballast/internal/leader"
+	"github.com/weidussx/ballast/internal/policy"
+	ballastwebhook "github.com/weidussx/ballast/internal/webhook"
 )
 
 const (
@@ -54,7 +54,7 @@ func webhookConfig() *admissionregistrationv1.MutatingWebhookConfiguration {
 			}},
 			MatchConditions: []admissionregistrationv1.MatchCondition{
 				{Name: "has-on-demand-annotation", Expression: "has(object.metadata.annotations) && '" + policy.AnnotationOnDemand + "' in object.metadata.annotations"},
-				{Name: "owned-by-replicaset", Expression: "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, r.kind == 'ReplicaSet' && has(r.controller) && r.controller)"},
+				{Name: "owned-by-replicaset", Expression: "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, r.apiVersion == 'apps/v1' && r.kind == 'ReplicaSet' && has(r.controller) && r.controller)"},
 			},
 		}},
 	}

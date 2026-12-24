@@ -13,8 +13,8 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"ballast.io/ballast/internal/metrics"
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/metrics"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 // Event reasons.

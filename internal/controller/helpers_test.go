@@ -15,7 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 const testNS = "shop"

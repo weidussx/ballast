@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"slices"
@@ -25,8 +26,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"ballast.io/ballast/internal/metrics"
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/metrics"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 // Field indexes.
@@ -64,6 +65,11 @@ const DefaultMaxReleasesPerPass = 100
 // other Deployments get a worker before its next batch.
 const nextBatch = time.Millisecond
 
+// recentReleaseTTL is how long a successful Pod release is remembered so a
+// stale informer cache on the next reconcile does not re-plan or over-allocate
+// the floor before the watch catches up.
+const recentReleaseTTL = 30 * time.Second
+
 // DeploymentReconciler applies the floor rule to one Deployment at a time.
 // controller-runtime never reconciles the same Deployment on two workers at
 // once; the maps below are shared across Deployments and guarded by mu.
@@ -92,6 +98,14 @@ type DeploymentReconciler struct {
 	// lastWarning holds one entry per Deployment and reason; forget drops
 	// them, so the map is bounded by the opted-in Deployments.
 	lastWarning map[warningKey]lastEvent
+	// recentReleases tracks Pods this leader successfully released, keyed by
+	// UID, until the informer cache reflects gate removal or the TTL expires.
+	recentReleases map[types.UID]recentRelease
+}
+
+type recentRelease struct {
+	capacity  policy.Capacity
+	expiresAt time.Time
 }
 
 type warningKey struct {
@@ -267,7 +281,7 @@ func (r *DeploymentReconciler) Reconcile(ctx context.Context, req reconcile.Requ
 		replicas = *d.Spec.Replicas
 	}
 	fs := floorSpec{floor: floor, others: others, replicas: replicas, want: floor.For(replicas), newest: newestReplicaSet(rsets)}
-	infos, byName := podInfos(pods)
+	infos, byName := r.podInfos(pods)
 	plan := policy.Decide(fs.want, fs.newest, replicaSetSize(rsets, fs.newest), infos)
 
 	requeue, more, err := r.releasePlan(ctx, plan.Assignments, byName, fs)
@@ -314,24 +328,61 @@ func (fs floorSpec) decide(a policy.Assignment) (dec policy.Decision, reason, no
 }
 
 // podInfos returns the planner's view of pods and an index by name. Every
-// Pod here has a controlling ReplicaSet (workload lists them by it).
-func podInfos(pods []corev1.Pod) ([]policy.PodInfo, map[string]*corev1.Pod) {
+// Pod here has a controlling ReplicaSet (workload lists them by it). Any Pod
+// that still appears gated in a lagging informer cache but was recently
+// released by this leader is presented as already released with its assigned
+// capacity so policy.Decide does not double-allocate the floor.
+func (r *DeploymentReconciler) podInfos(pods []corev1.Pod) ([]policy.PodInfo, map[string]*corev1.Pod) {
+	now := r.now()
 	infos := make([]policy.PodInfo, 0, len(pods))
 	byName := make(map[string]*corev1.Pod, len(pods))
+
+	r.mu.Lock()
+	r.pruneRecentReleasesLocked(now)
 	for i := range pods {
 		p := &pods[i]
 		byName[p.Name] = p
 		ref := metav1.GetControllerOf(p)
+		gated := HasGate(p)
+		cap := policy.Capacity(p.Labels[policy.LabelCapacity])
+		if !gated {
+			delete(r.recentReleases, p.UID)
+		} else if rel, ok := r.recentReleases[p.UID]; ok {
+			gated = false
+			cap = rel.capacity
+		}
 		infos = append(infos, policy.PodInfo{
 			Name:       p.Name,
 			Created:    p.CreationTimestamp.Time,
-			Gated:      HasGate(p),
-			Capacity:   policy.Capacity(p.Labels[policy.LabelCapacity]),
+			Gated:      gated,
+			Capacity:   cap,
 			Active:     active(p),
 			ReplicaSet: ref.Name,
 		})
 	}
+	r.mu.Unlock()
 	return infos, byName
+}
+
+func (r *DeploymentReconciler) recordRelease(uid types.UID, cap policy.Capacity) {
+	if uid == "" {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	if r.recentReleases == nil {
+		r.recentReleases = map[types.UID]recentRelease{}
+	}
+	r.recentReleases[uid] = recentRelease{capacity: cap, expiresAt: now.Add(recentReleaseTTL)}
+	r.mu.Unlock()
+}
+
+func (r *DeploymentReconciler) pruneRecentReleasesLocked(now time.Time) {
+	for uid, rel := range r.recentReleases {
+		if !now.Before(rel.expiresAt) {
+			delete(r.recentReleases, uid)
+		}
+	}
 }
 
 // replicaSetSize returns status.replicas of the named ReplicaSet, 0 if absent.
@@ -347,18 +398,21 @@ func replicaSetSize(rsets []appsv1.ReplicaSet, name string) int32 {
 
 // releasePlan releases the assigned Pods in order, at most maxReleases per
 // pass. more reports that assignments are left for the next batch; requeue
-// that a release hit a Conflict or NotFound.
+// that a release hit a Conflict or NotFound. A non-conflict error on one Pod
+// is accumulated and returned without starving the remaining Pods in the pass.
 func (r *DeploymentReconciler) releasePlan(ctx context.Context, assignments []policy.Assignment, byName map[string]*corev1.Pod, fs floorSpec) (requeue, more bool, err error) {
 	log := logf.FromContext(ctx)
+	var errs []error
 	for i, a := range assignments {
 		if i == r.maxReleases() {
-			return requeue, true, nil
+			return requeue, true, errors.Join(errs...)
 		}
 		p := byName[a.Pod]
 		dec, reason, note := fs.decide(a)
-		retry, err := r.release(ctx, p, dec, reason, note)
-		if err != nil {
-			return false, false, err
+		retry, rerr := r.release(ctx, p, dec, reason, note)
+		if rerr != nil {
+			errs = append(errs, rerr)
+			continue
 		}
 		if retry {
 			requeue = true
@@ -366,7 +420,7 @@ func (r *DeploymentReconciler) releasePlan(ctx context.Context, assignments []po
 		}
 		log.V(1).Info("released pod", "pod", p.Name, "capacity", dec.Capacity, "required", dec.Required)
 	}
-	return requeue, false, nil
+	return requeue, false, errors.Join(errs...)
 }
 
 // release releases one Pod. A Conflict or NotFound is not an error: retry
@@ -375,6 +429,9 @@ func (r *DeploymentReconciler) release(ctx context.Context, p *corev1.Pod, dec p
 	err = r.Releaser.Release(ctx, p, dec, reason, note)
 	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 		return true, nil
+	}
+	if err == nil {
+		r.recordRelease(p.UID, dec.Capacity)
 	}
 	return false, err
 }
@@ -415,20 +472,42 @@ func (r *DeploymentReconciler) workload(ctx context.Context, d *appsv1.Deploymen
 }
 
 func (r *DeploymentReconciler) releaseAll(ctx context.Context, pods []corev1.Pod, reason, note string) (reconcile.Result, error) {
-	requeue, sent := false, 0
+	now := r.now()
+	var toRelease []*corev1.Pod
+	r.mu.Lock()
+	r.pruneRecentReleasesLocked(now)
 	for i := range pods {
-		if !HasGate(&pods[i]) {
+		p := &pods[i]
+		if !HasGate(p) {
+			delete(r.recentReleases, p.UID)
 			continue
 		}
+		if _, ok := r.recentReleases[p.UID]; ok {
+			continue
+		}
+		toRelease = append(toRelease, p)
+	}
+	r.mu.Unlock()
+
+	var errs []error
+	requeue, sent := false, 0
+	for _, p := range toRelease {
 		if sent == r.maxReleases() {
+			if err := errors.Join(errs...); err != nil {
+				return reconcile.Result{}, err
+			}
 			return reconcile.Result{RequeueAfter: nextBatch}, nil
 		}
 		sent++
-		retry, err := r.release(ctx, &pods[i], policy.Decision{Capacity: policy.CapacityNone}, reason, note)
+		retry, err := r.release(ctx, p, policy.Decision{Capacity: policy.CapacityNone}, reason, note)
 		if err != nil {
-			return reconcile.Result{}, err
+			errs = append(errs, err)
+			continue
 		}
 		requeue = requeue || retry
+	}
+	if err := errors.Join(errs...); err != nil {
+		return reconcile.Result{}, err
 	}
 	return requeueIf(requeue), nil
 }

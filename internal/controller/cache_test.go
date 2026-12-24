@@ -13,7 +13,7 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 func bulky(m *metav1.ObjectMeta) {

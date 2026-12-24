@@ -17,7 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 type gateFixture struct {
@@ -139,6 +139,23 @@ func TestGateUnsupportedOwner(t *testing.T) {
 	bareRS := replicaSet(nil, "bare-rs", "", t0)
 	d := deployment("gone", nil, nil)
 	orphanRS := replicaSet(d, "orphan-rs", "1", t0) // its Deployment is not in the client
+
+	// Same-name ReplicaSet / Deployment with a different UID (deleted and recreated).
+	liveD := deployment("recreated", nil, nil)
+	liveRS := replicaSet(liveD, "recreated-rs", "1", t0)
+	staleRefPod := gatedPod(liveRS, "x", t0)
+	staleRefPod.OwnerReferences[0].UID = "uid-old-rs"
+
+	oldD := deployment("recreated", nil, nil)
+	oldD.UID = "uid-old-deployment"
+	staleDRS := replicaSet(oldD, "stale-d-rs", "1", t0)
+
+	wrongAPIVersionPod := gatedPod(liveRS, "x", t0)
+	wrongAPIVersionPod.OwnerReferences[0].APIVersion = "custom.io/v1"
+
+	wrongAPIVersionRS := replicaSet(liveD, "wrong-api-rs", "1", t0)
+	wrongAPIVersionRS.OwnerReferences[0].APIVersion = "custom.io/v1"
+
 	cases := []struct {
 		name string
 		objs []client.Object
@@ -148,6 +165,10 @@ func TestGateUnsupportedOwner(t *testing.T) {
 		{"ReplicaSet without Deployment", []client.Object{bareRS, gatedPod(bareRS, "x", t0)}},
 		{"ReplicaSet missing", []client.Object{gatedPod(replicaSet(nil, "missing", "", t0), "x", t0)}},
 		{"Deployment missing", []client.Object{orphanRS, gatedPod(orphanRS, "x", t0)}},
+		{"ReplicaSet UID mismatch", []client.Object{liveD, liveRS, staleRefPod}},
+		{"Deployment UID mismatch", []client.Object{liveD, staleDRS, gatedPod(staleDRS, "x", t0)}},
+		{"ReplicaSet wrong APIVersion", []client.Object{liveD, liveRS, wrongAPIVersionPod}},
+		{"Deployment wrong APIVersion", []client.Object{liveD, wrongAPIVersionRS, gatedPod(wrongAPIVersionRS, "x", t0)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

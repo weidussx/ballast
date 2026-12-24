@@ -14,7 +14,7 @@ GOLANGCI_LINT := $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
 
 VERSION ?= dev
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
-VERSION_PKG := ballast.io/ballast/internal/version
+VERSION_PKG := github.com/weidussx/ballast/internal/version
 LDFLAGS := -s -w -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT)
 
 IMAGE ?= ballast:$(VERSION)

@@ -18,7 +18,11 @@ admissionPolicy.enabled=false to back out.
 {{- $user := include "ballast.serviceAccountUser" . }}
 {{- $ns := .Release.Namespace }}
 {{- $match := printf "request.userInfo.username == %s" (squote $user) }}
-{{- $policies := list "pods" "secrets" "leases" "webhook-config" }}
+{{- $tlsMode := include "ballast.webhookTLSMode" . }}
+{{- $policies := list "pods" "leases" }}
+{{- if eq $tlsMode "self-managed" }}
+{{- $policies = list "pods" "secrets" "leases" "webhook-config" }}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -78,7 +82,12 @@ spec:
         (has(object.spec.affinity) == has(oldObject.spec.affinity) &&
          (!has(object.spec.affinity) || object.spec.affinity == oldObject.spec.affinity)) ||
         variables.oldGates.exists(g, g.name == variables.gate)
-      message: Ballast may change spec.affinity only on a Pod that carries its scheduling gate.
+      message: Ballast may change spec.affinity.nodeAffinity only on a Pod that carries its scheduling gate.
+      reason: Forbidden
+    - expression: >-
+        object.spec.?affinity.?podAffinity == oldObject.spec.?affinity.?podAffinity &&
+        object.spec.?affinity.?podAntiAffinity == oldObject.spec.?affinity.?podAntiAffinity
+      message: Ballast may not change a Pod's podAffinity or podAntiAffinity.
       reason: Forbidden
     - expression: >-
         variables.newLabels.all(k, k == variables.capacityLabel ||
@@ -101,6 +110,7 @@ spec:
         object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([])
       message: Ballast may not change a Pod's ownerReferences or finalizers.
       reason: Forbidden
+{{- if eq $tlsMode "self-managed" }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -128,6 +138,7 @@ spec:
     - expression: "!has(object.type) || object.type == 'Opaque'"
       message: Ballast may only write Secrets of type Opaque.
       reason: Forbidden
+{{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -150,6 +161,7 @@ spec:
     - expression: {{ printf "request.namespace == %s && object.metadata.name == %s" (squote $ns) (squote (include "ballast.leaseName" .)) | quote }}
       message: {{ printf "Ballast may only write the Lease %s/%s." $ns (include "ballast.leaseName" .) | quote }}
       reason: Forbidden
+{{- if eq $tlsMode "self-managed" }}
 ---
 # RBAC already limits Ballast to its own MutatingWebhookConfiguration; this
 # limits the change to caBundle. Without it a compromised Ballast could widen
@@ -200,6 +212,7 @@ spec:
           o.?reinvocationPolicy == w.?reinvocationPolicy))
       message: Ballast may only change clientConfig.caBundle of its webhooks.
       reason: Forbidden
+{{- end }}
 {{- range $policies }}
 ---
 apiVersion: admissionregistration.k8s.io/v1

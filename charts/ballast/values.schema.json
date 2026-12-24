@@ -45,6 +45,8 @@
         },
         "onDemandDeletionCost": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
         "maxConcurrentReconciles": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "kubeAPIQPS": { "type": "number", "exclusiveMinimum": 0 },
+        "kubeAPIBurst": { "type": "integer", "minimum": 1 },
         "logLevel": {
           "oneOf": [
             { "type": "string", "pattern": "^(debug|info|error|panic|[1-9][0-9]*)$" },
@@ -59,6 +61,15 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["self-managed", "external"] },
+            "secretName": { "type": "string" },
+            "webhookAnnotations": { "type": "object" }
+          }
+        },
         "namespaceSelector": { "type": "object" }
       }
     },
@@ -90,6 +101,7 @@
     "defaultTopologySpread": { "type": "boolean" },
     "topologySpreadConstraints": { "type": "array" },
     "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+    "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
     "metrics": {
       "type": "object",
       "additionalProperties": false,

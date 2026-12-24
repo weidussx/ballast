@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"time"
@@ -25,12 +26,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	"ballast.io/ballast/internal/certs"
-	"ballast.io/ballast/internal/controller"
-	"ballast.io/ballast/internal/leader"
-	"ballast.io/ballast/internal/policy"
-	"ballast.io/ballast/internal/version"
-	ballastwebhook "ballast.io/ballast/internal/webhook"
+	"github.com/weidussx/ballast/internal/certs"
+	"github.com/weidussx/ballast/internal/controller"
+	"github.com/weidussx/ballast/internal/leader"
+	"github.com/weidussx/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/version"
+	ballastwebhook "github.com/weidussx/ballast/internal/webhook"
 )
 
 type options struct {
@@ -38,12 +39,15 @@ type options struct {
 	metricsSecure                                 bool
 	webhookPort                                   int
 	maxConcurrentReconciles                       int
+	kubeAPIQPS                                    float64
+	kubeAPIBurst                                  int
 	leaderElect                                   bool
 	leaderElectionID, leaderElectionNamespace     string
 	webhookConfigName, webhookService, certSecret string
+	certDir                                       string
 	gateTimeout, gateWarnAfter                    time.Duration
 	existingAffinityProvisioner                   string
-	onDemandDeletionCost                          int
+	onDemandDeletionCost                          int64
 }
 
 func main() {
@@ -52,6 +56,8 @@ func main() {
 	flag.BoolVar(&o.metricsSecure, "metrics-secure", true,
 		"Serve /metrics over HTTPS (in-memory self-signed certificate) and require a bearer token allowed to get the /metrics non-resource URL. false serves plain HTTP with no auth (local runs only).")
 	flag.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4, "Workers for each of the Deployment and gate controllers.")
+	flag.Float64Var(&o.kubeAPIQPS, "kube-api-qps", 50, "Maximum QPS to the Kubernetes API server.")
+	flag.IntVar(&o.kubeAPIBurst, "kube-api-burst", 100, "Maximum burst for throttle to the Kubernetes API server.")
 	flag.StringVar(&o.probeAddr, "health-probe-bind-address", ":8081", "Address for /healthz and /readyz.")
 	flag.IntVar(&o.webhookPort, "webhook-port", 9443, "HTTPS port of the Pod webhook.")
 	flag.BoolVar(&o.leaderElect, "leader-elect", true, "Use a Lease so only one replica reconciles.")
@@ -60,11 +66,12 @@ func main() {
 	flag.StringVar(&o.webhookConfigName, "webhook-config-name", "ballast", "MutatingWebhookConfiguration whose caBundle Ballast maintains.")
 	flag.StringVar(&o.webhookService, "webhook-service-name", "ballast-webhook", "Service in front of the webhook (certificate DNS names).")
 	flag.StringVar(&o.certSecret, "cert-secret-name", "ballast-webhook-cert", "Secret holding the self-signed CA and serving certificate.")
+	flag.StringVar(&o.certDir, "cert-dir", "", "Directory containing tls.crt and tls.key for the webhook (disables self-signed certificate management and caBundle patching).")
 	flag.DurationVar(&o.gateTimeout, "gate-timeout", 120*time.Second, "Release a Pod with no capacity constraint after it has been gated this long.")
 	flag.DurationVar(&o.gateWarnAfter, "gate-warn-after", 60*time.Second, "Emit a GateSlow Warning Event after a Pod has been gated this long.")
 	flag.StringVar(&o.existingAffinityProvisioner, "existing-affinity-provisioner", string(policy.ProvisionerEKS),
 		"Capacity label to use when a Pod already has required node affinity: eks or karpenter.")
-	flag.IntVar(&o.onDemandDeletionCost, "on-demand-deletion-cost", 100, "controller.kubernetes.io/pod-deletion-cost written on On-Demand Pods (0 disables).")
+	flag.Int64Var(&o.onDemandDeletionCost, "on-demand-deletion-cost", 100, "controller.kubernetes.io/pod-deletion-cost written on On-Demand Pods (0 disables).")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -107,15 +114,25 @@ func run(ctx context.Context, o options) error {
 		return err
 	}
 
-	certManager := &certs.Manager{
-		Namespace:         namespace,
-		SecretName:        o.certSecret,
-		ServiceName:       o.webhookService,
-		WebhookConfigName: o.webhookConfigName,
-		Interval:          30 * time.Second,
+	var certManager *certs.Manager
+	var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if o.certDir == "" {
+		certManager = &certs.Manager{
+			Namespace:         namespace,
+			SecretName:        o.certSecret,
+			ServiceName:       o.webhookService,
+			WebhookConfigName: o.webhookConfigName,
+			Interval:          30 * time.Second,
+		}
+		getCert = certManager.GetCertificate
 	}
 
-	cfg := ctrl.GetConfigOrDie()
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return fmt.Errorf("load kubeconfig: %w", err)
+	}
+	cfg.QPS = float32(o.kubeAPIQPS)
+	cfg.Burst = o.kubeAPIBurst
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                        scheme,
 		Metrics:                       metricsOptions(o),
@@ -124,19 +141,18 @@ func run(ctx context.Context, o options) error {
 		LeaderElectionID:              o.leaderElectionID,
 		LeaderElectionNamespace:       o.leaderElectionNamespace,
 		LeaderElectionReleaseOnCancel: true,
-		WebhookServer: webhook.NewServer(webhook.Options{
-			Port:    o.webhookPort,
-			TLSOpts: webhookTLSOpts(certManager.GetCertificate),
-		}),
-		Cache: cacheOpts,
+		WebhookServer:                 webhook.NewServer(webhookServerOptions(o, getCert)),
+		Cache:                         cacheOpts,
 	})
 	if err != nil {
 		return fmt.Errorf("create manager: %w", err)
 	}
-	certManager.Reader = mgr.GetAPIReader()
-	certManager.Writer = mgr.GetClient()
-	if err := mgr.Add(certManager); err != nil {
-		return err
+	if certManager != nil {
+		certManager.Reader = mgr.GetAPIReader()
+		certManager.Writer = mgr.GetClient()
+		if err := mgr.Add(certManager); err != nil {
+			return err
+		}
 	}
 
 	var lease ballastwebhook.LeaderChecker = alwaysFresh{}
@@ -184,11 +200,11 @@ func addControllers(ctx context.Context, mgr ctrl.Manager, o options, fallback p
 	return nil
 }
 
-// webhookReady is the readiness check: the serving certificate is loaded,
-// the webhook server is up, and some replica holds a fresh leader Lease.
+// webhookReady is the readiness check: the serving certificate is loaded (when
+// self-managed), the webhook server is up, and some replica holds a fresh leader Lease.
 func webhookReady(certManager *certs.Manager, webhookStarted healthz.Checker, lease ballastwebhook.LeaderChecker) healthz.Checker {
 	return func(req *http.Request) error {
-		if !certManager.Loaded() {
+		if certManager != nil && !certManager.Loaded() {
 			return errors.New("serving certificate not loaded")
 		}
 		if err := webhookStarted(req); err != nil {
@@ -212,11 +228,31 @@ func (o options) validate() error {
 	if o.maxConcurrentReconciles < 1 {
 		return fmt.Errorf("--max-concurrent-reconciles must be at least 1, got %d", o.maxConcurrentReconciles)
 	}
-	// Ballast writes exactly these two objects in its namespace (an admission
-	// policy may pin it to them), so their names must be valid.
-	for flagName, v := range map[string]string{"--cert-secret-name": o.certSecret, "--leader-election-id": o.leaderElectionID} {
+	if o.kubeAPIQPS <= 0 || math.IsNaN(o.kubeAPIQPS) || math.IsInf(o.kubeAPIQPS, 0) || o.kubeAPIQPS > math.MaxFloat32 {
+		return fmt.Errorf("--kube-api-qps must be positive and finite, got %v", o.kubeAPIQPS)
+	}
+	if o.kubeAPIBurst <= 0 {
+		return fmt.Errorf("--kube-api-burst must be at least 1, got %d", o.kubeAPIBurst)
+	}
+	if o.onDemandDeletionCost < math.MinInt32 || o.onDemandDeletionCost > math.MaxInt32 {
+		return fmt.Errorf("--on-demand-deletion-cost must fit in int32, got %d", o.onDemandDeletionCost)
+	}
+	// Ballast writes these objects in its namespace (an admission policy may
+	// pin it to them), so their names must be valid. The certificate and
+	// webhook flags are only used when managing certificates itself (--cert-dir empty).
+	subdomains := map[string]string{"--leader-election-id": o.leaderElectionID}
+	if o.certDir == "" {
+		subdomains["--cert-secret-name"] = o.certSecret
+		subdomains["--webhook-config-name"] = o.webhookConfigName
+	}
+	for flagName, v := range subdomains {
 		if errs := validation.IsDNS1123Subdomain(v); len(errs) > 0 {
 			return fmt.Errorf("%s=%q: %s", flagName, v, errs[0])
+		}
+	}
+	if o.certDir == "" {
+		if errs := validation.IsDNS1035Label(o.webhookService); len(errs) > 0 {
+			return fmt.Errorf("--webhook-service-name=%q: %s", o.webhookService, errs[0])
 		}
 	}
 	return nil
@@ -231,17 +267,35 @@ func metricsOptions(o options) metricsserver.Options {
 	if o.metricsSecure {
 		opts.SecureServing = true
 		opts.FilterProvider = filters.WithAuthenticationAndAuthorization
-		opts.TLSOpts = []func(*tls.Config){disableHTTP2, func(c *tls.Config) { c.MinVersion = tls.VersionTLS12 }}
+		opts.TLSOpts = []func(*tls.Config){disableHTTP2, minTLS12}
 	}
 	return opts
 }
 
-// webhookTLSOpts serves the certificate certs.Manager keeps, over HTTP/1.1.
+func webhookServerOptions(o options, get func(*tls.ClientHelloInfo) (*tls.Certificate, error)) webhook.Options {
+	opts := webhook.Options{
+		Port:    o.webhookPort,
+		TLSOpts: webhookTLSOpts(get),
+	}
+	if o.certDir != "" {
+		opts.CertDir = o.certDir
+	}
+	return opts
+}
+
+// webhookTLSOpts limits the webhook server to TLS 1.2+ and HTTP/1.1. When get
+// is non-nil (self-managed mode), it wires GetCertificate to certs.Manager;
+// when nil (--cert-dir mode), controller-runtime's CertDir watcher supplies it.
 func webhookTLSOpts(get func(*tls.ClientHelloInfo) (*tls.Certificate, error)) []func(*tls.Config) {
-	return []func(*tls.Config){disableHTTP2, func(c *tls.Config) {
-		c.MinVersion = tls.VersionTLS12
-		c.GetCertificate = get
-	}}
+	opts := []func(*tls.Config){disableHTTP2, minTLS12}
+	if get != nil {
+		opts = append(opts, func(c *tls.Config) { c.GetCertificate = get })
+	}
+	return opts
+}
+
+func minTLS12(c *tls.Config) {
+	c.MinVersion = tls.VersionTLS12
 }
 
 // disableHTTP2 limits a TLS server to HTTP/1.1 (HTTP/2 rapid reset,

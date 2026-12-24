@@ -11,7 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 // maxRevisionValue bounds the deployment.kubernetes.io/revision value kept

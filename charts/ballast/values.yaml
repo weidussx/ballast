@@ -18,7 +18,7 @@ replicaCount: 2
 
 image:
   # -- Image repository.
-  repository: ballast.io/ballast
+  repository: ghcr.io/weidussx/ballast
   # -- Image tag (required, e.g. v0.1.0). Rendering fails if empty.
   tag: ""
   # -- Optional image digest (sha256:...). When set the image is pulled as
@@ -67,6 +67,10 @@ controller:
   # -- `--max-concurrent-reconciles`: workers for each of the Deployment and gate
   # controllers, so one large Deployment doesn't hold up everyone else's Pods.
   maxConcurrentReconciles: 4
+  # -- `--kube-api-qps`: maximum QPS to the Kubernetes API server.
+  kubeAPIQPS: 50
+  # -- `--kube-api-burst`: maximum burst for throttle to the Kubernetes API server.
+  kubeAPIBurst: 100
   # -- `--zap-log-level`: debug, info, error, or an integer verbosity.
   logLevel: info
   # -- `--zap-encoder`: json or console.
@@ -75,12 +79,25 @@ controller:
   extraArgs: []
 
 webhook:
+  tls:
+    # -- How webhook TLS certificates are managed: `self-managed` (default) or
+    # `external` (e.g. cert-manager). In `external` mode Ballast reads tls.crt
+    # and tls.key from the mounted Secret instead of managing a Secret or
+    # patching the MutatingWebhookConfiguration caBundle, so those RBAC
+    # permissions and admission policies are omitted.
+    mode: self-managed
+    # -- Required when mode is `external`: Secret in the release namespace with
+    # `tls.crt` and `tls.key`.
+    secretName: ""
+    # -- Optional annotations on the MutatingWebhookConfiguration (for example
+    # `cert-manager.io/inject-ca-from: kube-system/ballast-webhook-cert`).
+    webhookAnnotations: {}
   # -- namespaceSelector of the MutatingWebhookConfiguration. Replaced as a whole
   # when overridden. Ballast's own Pods are always excluded by an objectSelector.
   #
-  # The caBundle is NOT set by the chart: the controller generates a self-signed CA
-  # into the <fullname>-webhook-cert Secret and patches the caBundle on start and
-  # every 30 s. Argo CD therefore needs:
+  # In `self-managed` mode the caBundle is NOT set by the chart: the controller
+  # generates a self-signed CA into the <fullname>-webhook-cert Secret and patches
+  # the caBundle on start and every 30 s. Argo CD therefore needs:
   #   ignoreDifferences:
   #     - group: admissionregistration.k8s.io
   #       kind: MutatingWebhookConfiguration
@@ -193,6 +210,10 @@ topologySpreadConstraints: []
 
 # -- Termination grace period for the Pod.
 terminationGracePeriodSeconds: 30
+# -- Native Kubernetes preStop sleep duration in seconds (0 disables) so
+# EndpointSlice propagation completes before SIGTERM stops the webhook server.
+# Uses lifecycle.preStop.sleep (works on distroless images without a shell).
+preStopSleepSeconds: 5
 
 metrics:
   # -- `--metrics-secure`: serve /metrics on :8080 over HTTPS (self-signed cert) and

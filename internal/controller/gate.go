@@ -20,8 +20,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"ballast.io/ballast/internal/metrics"
-	"ballast.io/ballast/internal/policy"
+	"github.com/weidussx/ballast/internal/metrics"
+	"github.com/weidussx/ballast/internal/policy"
 )
 
 // ownerGrace is how long a gated Pod whose ReplicaSet or Deployment is not
@@ -126,23 +126,30 @@ func (r *GateReconciler) release(ctx context.Context, pod *corev1.Pod, reason, n
 }
 
 // ownedByDeployment reports whether pod's controller is a ReplicaSet that is
-// itself controlled by a Deployment, all present in the cache.
+// itself controlled by a Deployment, all present in the cache with matching
+// APIVersion and UID.
 func (r *GateReconciler) ownedByDeployment(ctx context.Context, pod *corev1.Pod) (bool, error) {
 	ref := metav1.GetControllerOf(pod)
-	if ref == nil || ref.Kind != "ReplicaSet" {
+	if ref == nil || ref.APIVersion != appsv1.SchemeGroupVersion.String() || ref.Kind != "ReplicaSet" {
 		return false, nil
 	}
 	var rs appsv1.ReplicaSet
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: ref.Name}, &rs); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
+	if rs.UID != ref.UID {
+		return false, nil
+	}
 	dref := metav1.GetControllerOf(&rs)
-	if dref == nil || dref.Kind != "Deployment" {
+	if dref == nil || dref.APIVersion != appsv1.SchemeGroupVersion.String() || dref.Kind != "Deployment" {
 		return false, nil
 	}
 	var d appsv1.Deployment
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: dref.Name}, &d); err != nil {
 		return false, client.IgnoreNotFound(err)
+	}
+	if d.UID != dref.UID {
+		return false, nil
 	}
 	return true, nil
 }

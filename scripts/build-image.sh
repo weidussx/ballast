@@ -8,7 +8,7 @@ cd "$repo_root"
 
 version="${VERSION:-dev}"
 commit="${COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
-image_repository="${IMAGE_REPOSITORY:-ballast.io/ballast}"
+image_repository="${IMAGE_REPOSITORY:-ghcr.io/weidussx/ballast}"
 image_tag="${IMAGE_TAG:-$version}"
 image="${IMAGE:-$image_repository:$image_tag}"
 platforms="${PLATFORMS:-linux/$(go env GOARCH)}"
@@ -42,7 +42,7 @@ set -- docker buildx build \
   --build-arg "VERSION=$image_tag" \
   --build-arg "COMMIT=$commit" \
   --provenance=mode=min \
-  --sbom=false \
+  --sbom=true \
   --tag "$image"
 if [ "$push" = 1 ]; then
   set -- "$@" --push

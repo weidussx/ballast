@@ -6,16 +6,21 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -137,7 +142,16 @@ func TestSyncCreatesSecretAndPatchesCABundle(t *testing.T) {
 	if !ca.IsCA {
 		t.Error("CA certificate is not a CA")
 	}
+	if ca.MaxPathLen != 0 || !ca.MaxPathLenZero {
+		t.Errorf("CA pathLen constraints: MaxPathLen=%d MaxPathLenZero=%v, want 0 and true", ca.MaxPathLen, ca.MaxPathLenZero)
+	}
+	if ca.SerialNumber.Sign() <= 0 {
+		t.Errorf("CA serial number = %s, want > 0", ca.SerialNumber)
+	}
 	srv := leaf(t, s.Data[KeyTLSCert])
+	if srv.SerialNumber.Sign() <= 0 {
+		t.Errorf("serving serial number = %s, want > 0", srv.SerialNumber)
+	}
 	if got := srv.NotAfter.Sub(start); got != ServingValidity {
 		t.Errorf("serving validity = %s, want %s", got, ServingValidity)
 	}
@@ -553,4 +567,182 @@ func TestSyncRefusesNonOpaqueSecret(t *testing.T) {
 	if len(getConfig(t, c).Webhooks[0].ClientConfig.CABundle) != 0 {
 		t.Error("caBundle written from a non-Opaque Secret")
 	}
+}
+
+func TestSerialPositive(t *testing.T) {
+	for range 32 {
+		n, err := serial()
+		if err != nil {
+			t.Fatalf("serial: %v", err)
+		}
+		if n.Sign() <= 0 {
+			t.Fatalf("serial = %s, want > 0", n)
+		}
+		if n.BitLen() > 127 {
+			t.Fatalf("serial bit length = %d, want <= 127", n.BitLen())
+		}
+	}
+}
+
+func countPEMCerts(t *testing.T, pemBytes []byte) int {
+	t.Helper()
+	n := 0
+	rest := pemBytes
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			return n
+		}
+		if _, err := x509.ParseCertificate(b.Bytes); err != nil {
+			t.Fatalf("invalid cert block %d: %v", n, err)
+		}
+		n++
+	}
+}
+
+func TestSyncCreateRaceLoadsWinnerInSingleSync(t *testing.T) {
+	ctx := context.Background()
+	c := fake.NewClientBuilder().WithObjects(webhookConfig()).Build()
+	// Winning replica creates the Secret first.
+	if err := newManager(c, &clock{t: start}).Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	winnerSecret := getSecret(t, c)
+
+	// Simulate the second replica seeing NotFound on its initial Get, losing
+	// Create with AlreadyExists, and then immediately reading the winner's
+	// Secret within the same Sync call.
+	var secretGets atomic.Int32
+	r := fake.NewClientBuilder().
+		WithObjects(winnerSecret.DeepCopy(), webhookConfig()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok && secretGets.Add(1) == 1 {
+					return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+	m := newManager(r, &clock{t: start})
+	if err := m.Sync(ctx); err != nil {
+		t.Fatalf("Sync failed on AlreadyExists race: %v", err)
+	}
+	if !m.Loaded() {
+		t.Fatal("certificate not loaded after single Sync on AlreadyExists race")
+	}
+	served, err := m.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(served.Certificate[0], leaf(t, winnerSecret.Data[KeyTLSCert]).Raw) {
+		t.Error("did not load the winning replica's certificate")
+	}
+}
+
+func TestStartRetriesQuicklyAfterInitialError(t *testing.T) {
+	var secretGets atomic.Int32
+	c := fake.NewClientBuilder().
+		WithObjects(webhookConfig()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok && secretGets.Add(1) <= 2 {
+					return errors.New("transient apiserver error")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+	m := newManager(c, &clock{t: start})
+	m.Interval = time.Hour // must NOT wait Interval on transient error
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- m.Start(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !m.Loaded() {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("Start did not retry quickly after initial Sync errors")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Start returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not stop after cancel")
+	}
+}
+
+func TestSyncCARotationRetainsOldCAUntilExpiry(t *testing.T) {
+	c := fake.NewClientBuilder().WithObjects(webhookConfig()).Build()
+	clk := &clock{t: start}
+	m := newManager(c, clk)
+	ctx := context.Background()
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the serving cert active just before CA rotation (renewed once within CA lifetime).
+	clk.t = start.Add(CAValidity - 180*24*time.Hour)
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	beforeRotation := getSecret(t, c)
+	oldServing := leaf(t, beforeRotation.Data[KeyTLSCert])
+
+	// Enter the CA renewal window while the old CA is still valid for ~89 days.
+	clk.t = start.Add(CAValidity - RenewBefore + time.Hour)
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rotated := getSecret(t, c)
+	if got := countPEMCerts(t, rotated.Data[KeyCACert]); got != 2 {
+		t.Fatalf("ca.crt has %d certs after rotation, want 2 (new CA + still-valid old CA)", got)
+	}
+	// Primary CA (first block) matches ca.key and is the new CA.
+	if _, err := parseCA(material{caCert: rotated.Data[KeyCACert], caKey: rotated.Data[KeyCAKey]}); err != nil {
+		t.Fatalf("parseCA after rotation: %v", err)
+	}
+	// Both the new serving cert AND an existing replica's old serving cert verify
+	// against the updated caBundle (zero-downtime rollover).
+	verifyAll(t, rotated, clk.t)
+	caBundle := getConfig(t, c).Webhooks[0].ClientConfig.CABundle
+	if !bytes.Equal(caBundle, rotated.Data[KeyCACert]) {
+		t.Fatal("caBundle does not equal rotated ca.crt")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caBundle) {
+		t.Fatal("caBundle failed to parse")
+	}
+	if _, err := oldServing.Verify(x509.VerifyOptions{DNSName: svc, Roots: pool, CurrentTime: clk.t}); err != nil {
+		t.Errorf("old replica serving cert not trusted by rotated caBundle: %v", err)
+	}
+
+	// A subsequent Sync while both CAs are valid is a no-op.
+	rv := rotated.ResourceVersion
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if getSecret(t, c).ResourceVersion != rv {
+		t.Error("Sync rewrote Secret unnecessarily while both CAs are still valid")
+	}
+
+	// Once the old CA expires, the next Sync prunes it from ca.crt and caBundle.
+	clk.t = start.Add(CAValidity + time.Hour)
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pruned := getSecret(t, c)
+	if got := countPEMCerts(t, pruned.Data[KeyCACert]); got != 1 {
+		t.Fatalf("ca.crt has %d certs after old CA expired, want 1", got)
+	}
+	if !bytes.Equal(getConfig(t, c).Webhooks[0].ClientConfig.CABundle, pruned.Data[KeyCACert]) {
+		t.Error("caBundle did not prune expired old CA")
+	}
+	verifyAll(t, pruned, clk.t)
 }

@@ -2,6 +2,8 @@ package leader
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,19 +136,175 @@ func TestCheckerLeaseMissing(t *testing.T) {
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("error %v does not wrap NotFound", err)
 	}
-	// The error is cached too.
-	fresh, err2 := c.Fresh(context.Background())
-	if err2 == nil || fresh || r.gets.Load() != 1 {
-		t.Errorf("second Fresh = %v, %v with %d gets; want cached error and 1 get", fresh, err2, r.gets.Load())
-	}
-	// Once created and the cache expires, it recovers.
+	// Transient errors are not cached: once the Lease is created, the very next
+	// call recovers immediately without waiting for CacheFor.
 	if err := cl.Create(context.Background(), lease(ptr("pod-a"), ptr(now), ptr[int32](15))); err != nil {
 		t.Fatal(err)
 	}
-	clk.advance(time.Second)
 	fresh, err = c.Fresh(context.Background())
 	if err != nil || !fresh {
 		t.Errorf("Fresh after Lease created = %v, %v; want true, nil", fresh, err)
+	}
+	if r.gets.Load() != 2 {
+		t.Errorf("gets = %d, want 2 (error was not cached)", r.gets.Load())
+	}
+}
+
+type blockingReader struct {
+	client.Reader
+	gets    atomic.Int32
+	started chan struct{}
+	release chan struct{}
+	fail    atomic.Bool
+}
+
+func (r *blockingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	r.gets.Add(1)
+	select {
+	case r.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if r.fail.Load() {
+		return errors.New("transient api error")
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestCheckerCoalescesConcurrentCallers(t *testing.T) {
+	cl := fake.NewClientBuilder().WithObjects(lease(ptr("pod-a"), ptr(now), ptr[int32](15))).Build()
+	r := &blockingReader{
+		Reader:  cl,
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	c := &Checker{Reader: r, Namespace: "ballast", Name: "ballast-leader", CacheFor: 2 * time.Second, Now: func() time.Time { return now }}
+
+	const callers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for range callers {
+		wg.Go(func() {
+			fresh, err := c.Fresh(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !fresh {
+				errs <- errors.New("want fresh=true")
+			}
+		})
+	}
+	<-r.started
+	// Give the remaining goroutines a moment to join the in-flight call.
+	time.Sleep(20 * time.Millisecond)
+	close(r.release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if got := r.gets.Load(); got != 1 {
+		t.Errorf("gets = %d for %d concurrent callers, want 1", got, callers)
+	}
+}
+
+func TestCheckerCanceledCallerDoesNotCancelOrPoisonOthers(t *testing.T) {
+	cl := fake.NewClientBuilder().WithObjects(lease(ptr("pod-a"), ptr(now), ptr[int32](15))).Build()
+	r := &blockingReader{
+		Reader:  cl,
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	c := &Checker{
+		Reader:      r,
+		Namespace:   "ballast",
+		Name:        "ballast-leader",
+		CacheFor:    2 * time.Second,
+		ReadTimeout: 2 * time.Second,
+		Now:         func() time.Time { return now },
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := c.Fresh(ctx1)
+		done1 <- err
+	}()
+	<-r.started
+
+	// Second caller joins the same in-flight singleflight call.
+	type result struct {
+		fresh bool
+		err   error
+	}
+	done2 := make(chan result, 1)
+	go func() {
+		fresh, err := c.Fresh(context.Background())
+		done2 <- result{fresh: fresh, err: err}
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Cancel caller 1 before the API read finishes; caller 1 must return
+	// context.Canceled promptly without aborting the shared API read.
+	cancel1()
+	select {
+	case err := <-done1:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("caller 1 did not return promptly after cancellation")
+	}
+
+	// Let the shared API read complete; caller 2 and subsequent callers succeed.
+	close(r.release)
+	select {
+	case res := <-done2:
+		if res.err != nil || !res.fresh {
+			t.Fatalf("caller 2 = %v, %v; want true, nil", res.fresh, res.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("caller 2 did not finish")
+	}
+
+	// Subsequent caller within CacheFor hits the populated cache with no extra Get.
+	fresh, err := c.Fresh(context.Background())
+	if err != nil || !fresh {
+		t.Fatalf("subsequent Fresh = %v, %v; want true, nil", fresh, err)
+	}
+	if got := r.gets.Load(); got != 1 {
+		t.Errorf("gets = %d, want 1", got)
+	}
+}
+
+func TestCheckerTransientErrorNotCached(t *testing.T) {
+	cl := fake.NewClientBuilder().WithObjects(lease(ptr("pod-a"), ptr(now), ptr[int32](15))).Build()
+	r := &blockingReader{
+		Reader:  cl,
+		started: make(chan struct{}, 4),
+		release: make(chan struct{}),
+	}
+	close(r.release)
+	r.fail.Store(true)
+	clk := &clock{t: now}
+	c := &Checker{Reader: r, Namespace: "ballast", Name: "ballast-leader", CacheFor: 10 * time.Second, Now: clk.now}
+
+	if fresh, err := c.Fresh(context.Background()); err == nil || fresh {
+		t.Fatalf("first Fresh = %v, %v; want false and transient error", fresh, err)
+	}
+	// Without advancing the clock, the next call retries and succeeds once the
+	// transient error clears.
+	r.fail.Store(false)
+	if fresh, err := c.Fresh(context.Background()); err != nil || !fresh {
+		t.Fatalf("second Fresh = %v, %v; want true, nil", fresh, err)
+	}
+	if got := r.gets.Load(); got != 2 {
+		t.Errorf("gets = %d, want 2", got)
 	}
 }
 

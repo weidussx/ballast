@@ -92,6 +92,26 @@ Validated --existing-affinity-provisioner value.
 {{- end }}
 
 {{/*
+Validated webhook.tls.mode value ("self-managed" or "external").
+*/}}
+{{- define "ballast.webhookTLSMode" -}}
+{{- $tls := (.Values.webhook.tls | default dict) -}}
+{{- $mode := toString (default "self-managed" $tls.mode) -}}
+{{- if not (has $mode (list "self-managed" "external")) -}}
+{{- fail (printf "webhook.tls.mode must be \"self-managed\" or \"external\", got %q" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end }}
+
+{{/*
+External webhook TLS Secret name. Fails rendering if empty when mode is external.
+*/}}
+{{- define "ballast.externalTLSSecretName" -}}
+{{- $tls := (.Values.webhook.tls | default dict) -}}
+{{- required "webhook.tls.secretName is required when webhook.tls.mode is \"external\"" $tls.secretName -}}
+{{- end }}
+
+{{/*
 Username of Ballast's ServiceAccount as the API server sees it; the admission
 policies match requests from exactly this user.
 */}}

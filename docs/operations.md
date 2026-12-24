@@ -21,7 +21,7 @@ Install or upgrade with Helm:
 
 ```sh
 helm upgrade --install ballast charts/ballast -n kube-system \
-  --set image.repository=ballast.io/ballast \
+  --set image.repository=ghcr.io/weidussx/ballast \
   --set image.tag=<tag>
 ```
 
@@ -84,6 +84,8 @@ The ones you're most likely to change:
 | `controller.gateWarnAfter` | `--gate-warn-after` | `60s` | Must stay below `gateTimeout`, or Ballast won't start |
 | `controller.onDemandDeletionCost` | `--on-demand-deletion-cost` | `100` | Workloads already use pod-deletion-cost for something else; `0` turns it off |
 | `controller.maxConcurrentReconciles` | `--max-concurrent-reconciles` | `4` | Many opted-in Deployments roll out at once and Pods wait for release. Each reconcile sends at most 100 release patches, then requeues, so one large Deployment can't hold a worker for long |
+| `controller.kubeAPIQPS`, `controller.kubeAPIBurst` | `--kube-api-qps`, `--kube-api-burst` | `50`, `100` | Large clusters where release bursts hit client-side API throttling |
+| `preStopSleepSeconds` | | `5` | Graceful drain window (`lifecycle.preStop.sleep.seconds`) before `SIGTERM` stops the webhook server so EndpointSlice updates propagate (`0` disables) |
 | `metrics.secure` | `--metrics-secure` | `true` | Never in a cluster; `false` serves `/metrics` as plain HTTP without auth |
 | `webhook.namespaceSelector` | | excludes `kube-system` | To exclude more namespaces. It's replaced as a whole |
 | `serviceMonitor.enabled` | | `false` | Your Prometheus uses the Prometheus Operator |
@@ -171,17 +173,37 @@ leader comes back (the safety valve also runs on the leader). See the failure mo
 
 ## Certificate Secret
 
-Ballast creates `kube-system/ballast-webhook-cert` itself (type `Opaque`, holding the CA and the
-serving certificate) and renews the serving certificate 90 days before it expires. Rules worth
-knowing:
+By default (`webhook.tls.mode: self-managed`), Ballast creates `kube-system/ballast-webhook-cert`
+itself (type `Opaque`, holding the CA and the serving certificate) and renews the serving
+certificate 90 days before it expires. Rules worth knowing:
 
 - You may pre-create the Secret (for example to own it in GitOps), but it must be type `Opaque`.
   Empty `data` is fine: Ballast fills it in. A Secret of any other type under that name is refused
   and left untouched, and Ballast logs an error until you delete it; the `ballast-secrets` admission
   policy also stops Ballast from creating anything but an `Opaque` Secret with exactly this name.
-- To rotate the CA, delete the Secret or empty its `data`. Each replica generates or reloads the
-  new material on its next 30 s sync and patches the caBundle; Pods created until every replica
-  serves the new certificate are admitted ungated.
+- To force an immediate CA rotation, delete the Secret or empty its `data`. Each replica generates
+  or reloads the new material on its next 30 s sync (and retries with short exponential backoff on
+  transient races or errors) and patches the caBundle; Pods created until every replica serves the
+  new certificate are admitted ungated. Automatic rotation of an expiring CA 90 days before expiry
+  is zero-downtime: Ballast appends the still-valid previous CA to `ca.crt` and `caBundle` until
+  the old CA expires, so replicas keep serving without TLS verification failures during rollover.
+
+To avoid granting Ballast write permissions on `secrets` and `mutatingwebhookconfigurations`, use
+an external certificate manager (for example cert-manager) with `webhook.tls.mode: external`:
+
+```yaml
+webhook:
+  tls:
+    mode: external
+    secretName: ballast-webhook-tls
+    webhookAnnotations:
+      cert-manager.io/inject-ca-from: kube-system/ballast-webhook-cert
+```
+
+In `external` mode the chart mounts `webhook.tls.secretName` read-only at `/etc/ballast/tls`,
+passes `--cert-dir=/etc/ballast/tls` (controller-runtime watches the files for rotation), and omits
+the `secrets` and `mutatingwebhookconfigurations` RBAC rules along with the `ballast-secrets` and
+`ballast-webhook-config` ValidatingAdmissionPolicies.
 
 ## Sizing
 
@@ -451,13 +473,13 @@ controller-runtime writes the holder identity as `<pod name>_<random suffix>`, h
 | ClusterRole `ballast` | cluster | `pods` | get, list, watch, patch | Watch managed Pods; release patch (a JSON merge patch, so no `update`) |
 | | | `apps/deployments`, `apps/replicasets` | get, list, watch | Floor and newest-ReplicaSet decisions |
 | | | `events`, `events.k8s.io/events` | create, patch, update | Events listed above |
-| | | `admissionregistration.k8s.io/mutatingwebhookconfigurations`, `resourceNames: [ballast]` | get, patch, update | Read and write the caBundle, only on Ballast's own configuration (read with a direct GET, so no list or watch) |
+| | | `admissionregistration.k8s.io/mutatingwebhookconfigurations`, `resourceNames: [ballast]` | get, patch, update | Read and write the caBundle, only on Ballast's own configuration (read with a direct GET, so no list or watch). Omitted when `webhook.tls.mode: external` |
 | | | `authentication.k8s.io/tokenreviews`, `authorization.k8s.io/subjectaccessreviews` | create | Authenticate and authorize `/metrics` callers (only with `metrics.secure`) |
 | ClusterRole `ballast-metrics-reader` | cluster | `nonResourceURLs: [/metrics]` | get | Bound to `metrics.readerSubjects`; nothing is bound by default |
 | Role `ballast` | `kube-system` | `coordination.k8s.io/leases` | create | Create the leader Lease (create can't be limited by name) |
 | | | same, `resourceNames: [ballast-leader]` | get, update, patch | Leader election and the webhook's freshness check, only on Ballast's own Lease |
-| | | `secrets` | create | Create the certificate Secret (create can't be limited by name) |
-| | | `secrets`, `resourceNames: [ballast-webhook-cert]` | get, update, patch | Read and renew only its own Secret |
+| | | `secrets` | create | Create the certificate Secret (create can't be limited by name). Omitted when `webhook.tls.mode: external` |
+| | | `secrets`, `resourceNames: [ballast-webhook-cert]` | get, update, patch | Read and renew only its own Secret. Omitted when `webhook.tls.mode: external` |
 
 RBAC can't say "only these fields of a Pod" or "create only this name", and Ballast's
 cluster-wide Pod `patch` would otherwise be enough to take over the cluster: a running Pod's
@@ -470,10 +492,10 @@ mutation the API server applies at CREATE, not a request Ballast makes.
 
 | Policy | Ballast may | Everything else is denied, for example |
 |---|---|---|
-| `ballast-pods` (Pod UPDATE) | Remove its own gate `ballast.io/capacity` (other gates stay); change `spec.affinity`, only while the Pod carries that gate; set the label `ballast.io/capacity` to `pending`, `on-demand`, `spot` or `none`; set the annotation `controller.kubernetes.io/pod-deletion-cost` to an integer | Container, init or ephemeral container changes (images), tolerations, nodeSelector, activeDeadlineSeconds, terminationGracePeriodSeconds, any other label or annotation, ownerReferences, finalizers |
-| `ballast-secrets` (Secret CREATE, UPDATE) | Write `kube-system/ballast-webhook-cert`, type `Opaque` | Any other name or namespace; a `kubernetes.io/service-account-token` Secret, which the token controller would fill with another ServiceAccount's token |
+| `ballast-pods` (Pod UPDATE) | Remove its own gate `ballast.io/capacity` (other gates stay); change `spec.affinity.nodeAffinity`, only while the Pod carries that gate; set the label `ballast.io/capacity` to `pending`, `on-demand`, `spot` or `none`; set the annotation `controller.kubernetes.io/pod-deletion-cost` to an integer | Container, init or ephemeral container changes (images), `podAffinity` / `podAntiAffinity` (even while gated), tolerations, nodeSelector, activeDeadlineSeconds, terminationGracePeriodSeconds, any other label or annotation, ownerReferences, finalizers |
+| `ballast-secrets` (Secret CREATE, UPDATE; `self-managed` TLS only) | Write `kube-system/ballast-webhook-cert`, type `Opaque` | Any other name or namespace; a `kubernetes.io/service-account-token` Secret, which the token controller would fill with another ServiceAccount's token |
 | `ballast-leases` (Lease CREATE, UPDATE) | Write `kube-system/ballast-leader` | Taking over another component's leader Lease (kube-scheduler, Karpenter and so on) |
-| `ballast-webhook-config` (MutatingWebhookConfiguration UPDATE) | Change `clientConfig.caBundle` of `ballast` | Changing rules, selectors, matchConditions, failurePolicy or the target, which would let it mutate every new Pod |
+| `ballast-webhook-config` (MutatingWebhookConfiguration UPDATE; `self-managed` TLS only) | Change `clientConfig.caBundle` of `ballast` | Changing rules, selectors, matchConditions, failurePolicy or the target, which would let it mutate every new Pod |
 
 If a policy ever rejects a legitimate release (for example after a Ballast change that writes
 something new), gated Pods stay gated, and the safety valve can't release them either because it

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -141,8 +142,14 @@ func TestFloorFor(t *testing.T) {
 		{"10%", 10, 1},
 		{"10%", 11, 2},
 		{"1%", 1, 1},
+		{"1%", 100, 1},
+		{"1%", 101, 2},
 		{"0%", 10, 0},
+		{"0%", math.MaxInt32, 0},
 		{"100%", 7, 7},
+		{"100%", math.MaxInt32, math.MaxInt32},
+		{"1%", math.MaxInt32, 21474837},
+		{"33%", math.MaxInt32, 708669604},
 		{"33%", 100, 33},
 		{"2", 5, 2},
 		{"2", 2, 2},

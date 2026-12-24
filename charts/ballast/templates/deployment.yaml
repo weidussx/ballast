@@ -1,5 +1,10 @@
 {{- $image := include "ballast.image" . }}
 {{- $provisioner := include "ballast.existingAffinityProvisioner" . }}
+{{- $tlsMode := include "ballast.webhookTLSMode" . }}
+{{- $externalTLSSecret := "" }}
+{{- if eq $tlsMode "external" }}
+{{- $externalTLSSecret = include "ballast.externalTLSSecretName" . }}
+{{- end }}
 {{- if lt (int .Values.replicaCount) 1 }}
 {{- fail "replicaCount must be at least 1" }}
 {{- end }}
@@ -64,14 +69,20 @@ spec:
             - --leader-elect=true
             - --leader-election-id={{ include "ballast.leaseName" . }}
             - --leader-election-namespace={{ .Release.Namespace }}
+            {{- if eq $tlsMode "external" }}
+            - --cert-dir=/etc/ballast/tls
+            {{- else }}
             - --webhook-config-name={{ include "ballast.webhookConfigName" . }}
             - --webhook-service-name={{ include "ballast.webhookServiceName" . }}
             - --cert-secret-name={{ include "ballast.certSecretName" . }}
+            {{- end }}
             - --gate-timeout={{ .Values.controller.gateTimeout }}
             - --gate-warn-after={{ .Values.controller.gateWarnAfter }}
             - --existing-affinity-provisioner={{ $provisioner }}
             - --on-demand-deletion-cost={{ int64 .Values.controller.onDemandDeletionCost }}
             - --max-concurrent-reconciles={{ int64 .Values.controller.maxConcurrentReconciles }}
+            - --kube-api-qps={{ .Values.controller.kubeAPIQPS }}
+            - --kube-api-burst={{ int64 .Values.controller.kubeAPIBurst }}
             - --zap-log-level={{ .Values.controller.logLevel }}
             - --zap-encoder={{ .Values.controller.logEncoder }}
             {{- range .Values.controller.extraArgs }}
@@ -118,6 +129,12 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+          {{- if gt (int64 .Values.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ int64 .Values.preStopSleepSeconds }}
+          {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -126,6 +143,18 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- if eq $tlsMode "external" }}
+          volumeMounts:
+            - name: webhook-tls
+              mountPath: /etc/ballast/tls
+              readOnly: true
+          {{- end }}
+      {{- if eq $tlsMode "external" }}
+      volumes:
+        - name: webhook-tls
+          secret:
+            secretName: {{ $externalTLSSecret }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
