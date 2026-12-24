@@ -1,0 +1,10 @@
+# Build context for Dockerfile (local builds): Go sources only. Allow-list, so
+# new top-level files (and secrets) stay out unless added here.
+# Dockerfile.prebuilt uses Dockerfile.prebuilt.dockerignore instead.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+**/*_test.go
+**/testdata/

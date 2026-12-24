@@ -1,0 +1,31 @@
+# Packages the binaries scripts/build-release-binaries.sh cross-compiles into
+# dist/linux-<arch>/ballast. It has no RUN step, so multi-architecture builds
+# do not need emulation.
+#
+# Dockerfile is the self-contained build for local use. Keep the runtime stage
+# of the two files identical. Build context: only dist/linux-*/ballast (see
+# Dockerfile.prebuilt.dockerignore).
+
+# distroless/static-debian13:nonroot, pinned by its multi-arch index digest
+# (amd64 + arm64). No shell, no package manager,
+# no CA bundle (Ballast only talks to the in-cluster API server). To bump:
+# `docker buildx imagetools inspect <image>:nonroot`, copy the top-level
+# "Digest:" here and into the runtime stage of Dockerfile.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=unknown
+
+LABEL org.opencontainers.image.title="ballast" \
+      org.opencontainers.image.description="Keeps a floor of On-Demand Pods per Deployment on mixed Spot/On-Demand clusters" \
+      org.opencontainers.image.source="https://ballast.io/ballast" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.base.name="gcr.io/distroless/static-debian13:nonroot"
+
+# Owned by root and not writable by the runtime user.
+COPY dist/linux-${TARGETARCH}/ballast /ballast
+
+USER 65532:65532
+ENTRYPOINT ["/ballast"]

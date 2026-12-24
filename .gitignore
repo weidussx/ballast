@@ -1,0 +1,33 @@
+# Build output
+/bin/
+/dist/
+*.test
+
+# Test and coverage output
+coverage.out
+coverage.html
+*.coverprofile
+
+# Build output
+/helm-rendered/
+
+# Helm packaging
+/charts/*/charts/
+/charts/*/*.tgz
+
+# Go workspace files (the repo is a single module)
+go.work
+go.work.sum
+
+# Credentials
+.env
+.env.*
+*.netrc
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

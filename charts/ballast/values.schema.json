@@ -1,0 +1,181 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Ballast chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": { "type": "object" },
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": {
+          "description": "Required. Emptiness is checked in the templates so the error message is explicit.",
+          "type": ["string", "number"]
+        },
+        "digest": { "type": "string", "pattern": "^(sha256:[a-f0-9]{64})?$" },
+        "commit": { "type": "string", "pattern": "^([0-9a-f]{7,40})?$" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "imagePullSecrets": { "type": "array" },
+    "strategy": { "type": "object" },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" },
+        "annotations": { "type": "object" }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gateTimeout": { "$ref": "#/definitions/duration" },
+        "gateWarnAfter": { "$ref": "#/definitions/duration" },
+        "existingAffinityProvisioner": {
+          "description": "eks or karpenter. Checked in the templates (fail) for a clearer error.",
+          "type": "string"
+        },
+        "onDemandDeletionCost": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+        "maxConcurrentReconciles": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "logLevel": {
+          "oneOf": [
+            { "type": "string", "pattern": "^(debug|info|error|panic|[1-9][0-9]*)$" },
+            { "type": "integer", "minimum": 1 }
+          ]
+        },
+        "logEncoder": { "type": "string", "enum": ["json", "console"] },
+        "extraArgs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "webhook": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "namespaceSelector": { "type": "object" }
+      }
+    },
+    "resources": { "type": "object" },
+    "goMemLimit": {
+      "description": "Go GOMEMLIMIT syntax. Empty = 90% of resources.limits.memory (Mi or Gi).",
+      "type": "string",
+      "pattern": "^(off|[0-9]+(B|KiB|MiB|GiB|TiB)?)?$"
+    },
+    "pdb": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxUnavailable": { "type": ["integer", "string"] },
+        "unhealthyPodEvictionPolicy": { "type": "string", "enum": ["", "AlwaysAllow", "IfHealthyBudget"] }
+      }
+    },
+    "podLabels": { "type": "object" },
+    "podAnnotations": { "type": "object" },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
+    "nodeSelector": { "type": "object" },
+    "tolerations": { "type": "array" },
+    "priorityClassName": { "type": "string" },
+    "defaultPodAntiAffinity": { "type": "boolean" },
+    "preferOnDemandNodes": { "type": "boolean" },
+    "affinity": { "type": "object" },
+    "defaultTopologySpread": { "type": "boolean" },
+    "topologySpreadConstraints": { "type": "array" },
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secure": { "type": "boolean" },
+        "readerSubjects": { "type": "array", "items": { "type": "object" } },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      }
+    },
+    "serviceMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "labels": { "type": "object" },
+        "interval": { "$ref": "#/definitions/duration" },
+        "scrapeTimeout": { "$ref": "#/definitions/duration" },
+        "metricRelabelings": { "type": "array" },
+        "relabelings": { "type": "array" },
+        "tlsConfig": { "type": "object" },
+        "authorization": { "type": "object" }
+      }
+    },
+    "admissionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "validationActions": {
+          "description": "Deny and Warn can't be combined (API server validation).",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["Deny", "Warn", "Audit"] }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "webhook": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowedCIDRs": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "probes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "from": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "apiServer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowedCIDRs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "ports": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 1, "maximum": 65535 } }
+          }
+        },
+        "extraIngress": { "type": "array", "items": { "type": "object" } },
+        "extraEgress": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  },
+  "definitions": {
+    "duration": {
+      "type": "string",
+      "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$"
+    }
+  }
+}

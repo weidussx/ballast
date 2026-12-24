@@ -1,0 +1,17 @@
+apiVersion: v2
+name: ballast
+description: >-
+  Ballast keeps a floor of On-Demand Pods per Deployment on mixed Spot/On-Demand
+  clusters, using a mutating webhook that adds a scheduling gate and a controller
+  that releases gated Pods with the right node affinity.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+# matchConditions on MutatingWebhookConfiguration is GA since 1.30, and
+# PodDisruptionBudget unhealthyPodEvictionPolicy is GA since 1.31.
+kubeVersion: ">=1.31.0-0"
+keywords:
+  - spot
+  - on-demand
+  - scheduling-gates
+  - webhook

@@ -1,0 +1,12 @@
+site_name: Ballast
+site_description: Keeps a floor of each Deployment's Pods on On-Demand nodes and the rest on Spot.
+nav:
+  - Home: index.md
+  - Rules and Examples: behaviour.md
+  - Design: design.md
+  - Operations: operations.md
+
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true

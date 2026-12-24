@@ -1,0 +1,36 @@
+# golangci-lint v2 configuration. Version pinned in Makefile
+# (GOLANGCI_LINT_VERSION) and used by scripts/ci-go-checks.sh.
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  # standard = errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  enable:
+    - errorlint # errors.Is/As instead of == and type assertions on wrapped errors
+    - misspell
+    - nolintlint # every //nolint names the linter and says why
+    - unconvert
+    - usestdlibvars
+  settings:
+    # No locale: the codebase and contract use British spelling ("labelled"),
+    # so only flag real misspellings, not US/UK variants.
+    misspell: {}
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    generated: lax
+    presets:
+      - common-false-positives
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: lax

@@ -1,0 +1,55 @@
+Ballast {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+Image: {{ include "ballast.image" . }}
+
+1. Check that Ballast is ready
+
+   kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "ballast.fullname" . }}
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "ballast.name" . }},app.kubernetes.io/instance={{ .Release.Name }}
+
+   A replica is Ready only when its serving cert is loaded AND the leader Lease is fresh.
+   If no Pod is Ready, the webhook fails open (failurePolicy Ignore) and Pods are admitted ungated.
+
+   # Leader (holderIdentity should be one of the Pods above)
+   kubectl -n {{ .Release.Namespace }} get lease {{ include "ballast.leaseName" . }} -o jsonpath='{.spec.holderIdentity}{"\n"}'
+
+   # Webhook Service has endpoints
+   kubectl -n {{ .Release.Namespace }} get endpointslices -l kubernetes.io/service-name={{ include "ballast.webhookServiceName" . }}
+
+   # The controller has filled in the caBundle (non-zero length)
+   kubectl get mutatingwebhookconfiguration {{ include "ballast.webhookConfigName" . }} -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | wc -c
+
+   # Serving cert Secret, created by the controller (not by this chart)
+   kubectl -n {{ .Release.Namespace }} get secret {{ include "ballast.certSecretName" . }}
+
+2. Opt a Deployment in
+
+   Add the annotations to the Pod template (spec.template.metadata.annotations),
+   not to the Deployment's own metadata:
+
+   spec:
+     template:
+       metadata:
+         annotations:
+           ballast.io/on-demand: "2"           # required: count, or a percent such as "30%" of spec.replicas (rounded up)
+           ballast.io/others: spot-preferred   # optional: spot-preferred (default) | spot-only
+
+   Only Pods whose controller owner is a ReplicaSet are gated. StatefulSet, Job,
+   DaemonSet and bare Pods are admitted unchanged. Namespaces excluded by
+   webhook.namespaceSelector are never gated:
+{{ toYaml .Values.webhook.namespaceSelector | indent 6 }}
+
+3. See where Pods landed
+
+   kubectl -n <namespace> get pods -L ballast.io/capacity
+     pending   = gated, waiting for the controller
+     on-demand = part of the On-Demand floor (pod-deletion-cost {{ .Values.controller.onDemandDeletionCost }})
+     spot      = released with Spot affinity
+     none      = released with no capacity constraint (timeout, invalid annotation, ...)
+
+   kubectl -n <namespace> get events --field-selector reason=FloorDeficit
+   kubectl -n <namespace> get events --field-selector reason=GateTimeout
+
+   Metrics: Service {{ include "ballast.metricsServiceName" . }}:{{ .Values.metrics.service.port }}/metrics
+{{- if .Values.metrics.secure }} over HTTPS; the scraper needs a token allowed to GET /metrics
+   (ClusterRole {{ include "ballast.metricsReaderName" . }}){{ end }}
+{{- if .Values.serviceMonitor.enabled }} (scraped by ServiceMonitor {{ include "ballast.fullname" . }}){{ end }}

@@ -1,0 +1,3 @@
+# Build context for Dockerfile.prebuilt: the cross-compiled binaries only.
+*
+!dist/linux-*/ballast

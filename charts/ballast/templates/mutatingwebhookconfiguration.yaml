@@ -1,0 +1,45 @@
+{{- /*
+caBundle is intentionally absent: the controller generates a self-signed CA into
+the cert Secret and patches clientConfig.caBundle on start and every 30 s.
+Argo CD needs ignoreDifferences on /webhooks/0/clientConfig/caBundle.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "ballast.webhookConfigName" . }}
+  labels:
+    {{- include "ballast.labels" . | nindent 4 }}
+webhooks:
+  - name: pods.ballast.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 5
+    reinvocationPolicy: Never
+    clientConfig:
+      service:
+        name: {{ include "ballast.webhookServiceName" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-pods
+        port: 443
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        scope: "Namespaced"
+    {{- with .Values.webhook.namespaceSelector }}
+    namespaceSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    objectSelector:
+      matchExpressions:
+        - key: app.kubernetes.io/name
+          operator: NotIn
+          values:
+            - {{ include "ballast.name" . }}
+    matchConditions:
+      - name: has-on-demand-annotation
+        expression: "has(object.metadata.annotations) && 'ballast.io/on-demand' in object.metadata.annotations"
+      - name: owned-by-replicaset
+        expression: "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, r.kind == 'ReplicaSet' && has(r.controller) && r.controller)"

@@ -1,0 +1,286 @@
+# Default values for the Ballast chart.
+# Install into kube-system, e.g.:
+#   helm upgrade --install ballast charts/ballast -n kube-system --set image.tag=<tag>
+
+# -- Overrides the chart name used in the app.kubernetes.io/name label and in the
+# webhook objectSelector that keeps Ballast from gating its own Pods.
+nameOverride: ""
+# -- Base name for every resource. Defaults to "ballast" regardless of the release
+# name, because the MutatingWebhookConfiguration, ClusterRole and ClusterRoleBinding
+# are cluster-scoped and the binary is told these names via flags. Derived names:
+# <fullname>-webhook (Service), <fullname>-metrics (Service), <fullname>-leader (Lease),
+# <fullname>-webhook-cert (Secret). Only change this if you run two copies side by side.
+fullnameOverride: ""
+
+# -- Number of replicas. Every replica serves the webhook; only the Lease leader
+# runs the reconcilers. 1, 2 and 3 are all supported.
+replicaCount: 2
+
+image:
+  # -- Image repository.
+  repository: ballast.io/ballast
+  # -- Image tag (required, e.g. v0.1.0). Rendering fails if empty.
+  tag: ""
+  # -- Optional image digest (sha256:...). When set the image is pulled as
+  # repository@digest and the tag is only used for the version label.
+  digest: ""
+  # -- Optional git commit the image was built from (7-40 hex). Written on the
+  # Deployment as the ballast.io/app-commit annotation.
+  commit: ""
+  # -- Image pull policy.
+  pullPolicy: IfNotPresent
+
+# -- Image pull secrets for the Pod (Secrets in the release namespace). Use
+# this for private container registries.
+imagePullSecrets: []
+
+# -- Deployment update strategy. maxUnavailable 0 keeps every existing replica
+# serving the webhook until its replacement is Ready.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+serviceAccount:
+  # -- Create the ServiceAccount. If false, `serviceAccount.name` must already exist.
+  create: true
+  # -- ServiceAccount name. Defaults to the fullname ("ballast").
+  name: ""
+  # -- Annotations on the ServiceAccount.
+  annotations: {}
+
+# -- Controller settings, passed to the binary as flags.
+controller:
+  # -- `--gate-timeout`: a Pod gated longer than this is released with no capacity constraint.
+  gateTimeout: 120s
+  # -- `--gate-warn-after`: emit a GateSlow Warning Event and metric after this long gated.
+  # Must be shorter than gateTimeout.
+  gateWarnAfter: 60s
+  # -- `--existing-affinity-provisioner`: label key family used when a Pod already has
+  # required node affinity. One of `eks` (eks.amazonaws.com/capacityType) or
+  # `karpenter` (karpenter.sh/capacity-type).
+  existingAffinityProvisioner: eks
+  # -- `--on-demand-deletion-cost`: value written to
+  # controller.kubernetes.io/pod-deletion-cost on On-Demand Pods.
+  onDemandDeletionCost: 100
+  # -- `--max-concurrent-reconciles`: workers for each of the Deployment and gate
+  # controllers, so one large Deployment doesn't hold up everyone else's Pods.
+  maxConcurrentReconciles: 4
+  # -- `--zap-log-level`: debug, info, error, or an integer verbosity.
+  logLevel: info
+  # -- `--zap-encoder`: json or console.
+  logEncoder: json
+  # -- Extra command-line arguments appended after the generated ones.
+  extraArgs: []
+
+webhook:
+  # -- namespaceSelector of the MutatingWebhookConfiguration. Replaced as a whole
+  # when overridden. Ballast's own Pods are always excluded by an objectSelector.
+  #
+  # The caBundle is NOT set by the chart: the controller generates a self-signed CA
+  # into the <fullname>-webhook-cert Secret and patches the caBundle on start and
+  # every 30 s. Argo CD therefore needs:
+  #   ignoreDifferences:
+  #     - group: admissionregistration.k8s.io
+  #       kind: MutatingWebhookConfiguration
+  #       name: ballast
+  #       jsonPointers:
+  #         - /webhooks/0/clientConfig/caBundle
+  # (plus `RespectIgnoreDifferences=true` in syncOptions so a sync does not wipe it).
+  namespaceSelector:
+    matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: NotIn
+        values:
+          - kube-system
+
+# -- Container resources. Sized for a cluster with a few thousand Deployments and
+# tens of thousands of ReplicaSets: every replica caches all ReplicaSets and the
+# leader also caches all Deployments, both cluster-wide, plus the Pods that carry
+# the ballast.io/capacity label (see "Sizing" in docs/operations.md).
+# No CPU limit: CFS throttling would add latency to the webhook (5 s timeout) and
+# to the leader's release bursts; the CPU request still guarantees a share.
+# Ephemeral storage only covers container logs (the root filesystem is read-only
+# and there are no volumes); kubelet rotates logs at about 50Mi by default.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+    ephemeral-storage: 64Mi
+  limits:
+    memory: 512Mi
+    ephemeral-storage: 256Mi
+
+# -- GOMEMLIMIT for the Go runtime (e.g. "460MiB"). Empty = 90% of
+# `resources.limits.memory`, computed when that is written in Mi or Gi (rendering
+# fails for other units, so set this explicitly then). The soft limit makes the
+# GC work harder before the container hits its memory limit instead of being
+# OOM-killed. If you set it explicitly, change it whenever you change the limit.
+goMemLimit: ""
+
+pdb:
+  # -- Create a PodDisruptionBudget.
+  enabled: true
+  # -- maxUnavailable rather than minAvailable: with replicaCount 1, minAvailable 1
+  # would block every node drain forever, and minAvailable N-1 has to be retuned
+  # whenever replicaCount changes. maxUnavailable 1 allows exactly one voluntary
+  # eviction at a time for 1, 2 or 3 replicas. The webhook fails open
+  # (failurePolicy Ignore), so a short gap only means Pods are admitted ungated.
+  maxUnavailable: 1
+  # -- Readiness depends on a fresh leader Lease, so when no leader is alive every
+  # replica is NotReady. AlwaysAllow lets those NotReady Pods be evicted instead of
+  # the PDB blocking drains in exactly that situation.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+
+# -- Extra labels on the Pod template.
+podLabels: {}
+# -- Annotations on the Pod template. The default gives OpenTelemetry metrics a
+# service name for attribution.
+# Keys you add are merged with it; set the key to null to drop it.
+podAnnotations:
+  resource.opentelemetry.io/service.name: ballast
+
+# -- Pod-level security context.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Container-level security context.
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Node selector for the Pod.
+nodeSelector: {}
+# -- Tolerations for the Pod.
+tolerations: []
+# -- Priority class name for the Pod (empty = cluster default).
+priorityClassName: ""
+
+# -- Render a preferred podAntiAffinity on kubernetes.io/hostname (weight 100)
+# when `affinity` is empty. Preferred, not required: required anti-affinity can
+# block a maxSurge 1 rollout on a small node pool.
+defaultPodAntiAffinity: true
+# -- Render a preferred nodeAffinity (weight 50) for On-Demand nodes
+# (karpenter.sh/capacity-type=on-demand or eks.amazonaws.com/capacityType=ON_DEMAND)
+# when `affinity` is empty, so one Spot reclaim doesn't take both replicas.
+# Preferred, so Ballast still schedules on Spot-only clusters.
+preferOnDemandNodes: true
+# -- Pod affinity. When non-empty it replaces the default anti-affinity and
+# On-Demand preference entirely.
+affinity: {}
+
+# -- Render topologySpreadConstraints across kubernetes.io/hostname and
+# topology.kubernetes.io/zone (maxSkew 1, ScheduleAnyway each) when
+# `topologySpreadConstraints` is empty.
+defaultTopologySpread: true
+# -- Topology spread constraints. When non-empty they replace the default entirely.
+# Strings are passed through `tpl`, so `{{ include "ballast.selectorLabels" . }}` works.
+topologySpreadConstraints: []
+
+# -- Termination grace period for the Pod.
+terminationGracePeriodSeconds: 30
+
+metrics:
+  # -- `--metrics-secure`: serve /metrics on :8080 over HTTPS (self-signed cert) and
+  # require a bearer token whose identity may GET the /metrics non-resource URL
+  # (checked with TokenReview and SubjectAccessReview). false = plain HTTP, no auth.
+  secure: true
+  service:
+    # -- Port of the <fullname>-metrics Service (targets container port 8080).
+    port: 8080
+  # -- Subjects bound (ClusterRoleBinding) to the <fullname>-metrics-reader
+  # ClusterRole, which allows GET on /metrics. Only rendered when metrics.secure
+  # is true and the list is non-empty. A Prometheus whose ClusterRole already
+  # allows nonResourceURLs /metrics (kube-prometheus-stack does) needs nothing here.
+  # Example:
+  #   - kind: ServiceAccount
+  #     name: kube-prometheus-stack-prometheus
+  #     namespace: monitoring
+  readerSubjects: []
+
+serviceMonitor:
+  # -- Create a Prometheus Operator ServiceMonitor for the metrics Service.
+  enabled: false
+  # -- Extra labels on the ServiceMonitor (e.g. the label your Prometheus selects on).
+  labels: {}
+  # -- Scrape interval.
+  interval: 30s
+  # -- Scrape timeout.
+  scrapeTimeout: 10s
+  # -- Metric relabelings for the endpoint.
+  metricRelabelings: []
+  # -- Relabelings for the endpoint.
+  relabelings: []
+  # -- TLS settings for the scrape when metrics.secure is true. The metrics
+  # certificate is self-signed by controller-runtime, so it can't be verified.
+  tlsConfig:
+    insecureSkipVerify: true
+  # -- Prometheus Operator `authorization` block (credentials from a Secret) for
+  # the scrape when metrics.secure is true. Empty = `bearerTokenFile` with the
+  # Prometheus Pod's own ServiceAccount token, which is what the
+  # <fullname>-metrics-reader binding or Prometheus' own ClusterRole authorizes.
+  authorization: {}
+
+# -- ValidatingAdmissionPolicies that limit what Ballast's own ServiceAccount can
+# write, so a compromised Ballast can't turn its cluster-wide Pod patch permission
+# into a cluster takeover. They match only requests from that ServiceAccount
+# (the webhook's mutation at Pod CREATE is not such a request). See "RBAC and
+# admission policies" in docs/operations.md.
+admissionPolicy:
+  # -- Create the policies and their bindings.
+  enabled: true
+  # -- validationActions of the bindings: [Deny], or [Warn, Audit] / [Audit] to
+  # only report. Deny and Warn can't be combined.
+  validationActions: [Deny]
+
+# -- NetworkPolicy for the Ballast Pods. Inert unless the cluster enforces
+# NetworkPolicy (on EKS: VPC CNI with enableNetworkPolicy). The defaults can't
+# break the webhook or probes; what they add is an egress lockdown (API server,
+# DNS, nothing else, so no IMDS or internet) and closing every other port.
+# See "NetworkPolicy" in docs/operations.md.
+networkPolicy:
+  # -- Create the NetworkPolicy.
+  enabled: true
+  webhook:
+    # -- CIDRs allowed to reach the webhook on TCP 9443. The EKS control plane
+    # calls it from cross-account ENIs in the cluster VPC, which no pod or
+    # namespace selector matches; narrow this to the VPC CIDR if you like.
+    allowedCIDRs: ["0.0.0.0/0", "::/0"]
+  metrics:
+    # -- NetworkPolicy peers allowed to scrape TCP 8080. Empty = any source
+    # (metrics.secure already requires an authorized token). Example:
+    #   - namespaceSelector:
+    #       matchLabels:
+    #         kubernetes.io/metadata.name: monitoring
+    from: []
+  probes:
+    # -- NetworkPolicy peers allowed on TCP 8081 (/healthz, /readyz). Empty = any
+    # source. Kubelet probes come from the node IP; VPC CNI and most CNIs allow
+    # node-to-local-Pod traffic anyway, so this only matters on CNIs that don't.
+    from: []
+  apiServer:
+    # -- CIDRs Ballast may reach on the ports below (the Kubernetes API server:
+    # the `kubernetes` Service IP and its endpoints). Narrow to the VPC CIDR and
+    # the Service CIDR for a tighter egress rule.
+    allowedCIDRs: ["0.0.0.0/0", "::/0"]
+    # -- API server ports: 443 (EKS, Service port) and 6443 (kubeadm endpoints).
+    ports: [443, 6443]
+  # -- Extra ingress rules, appended as-is.
+  extraIngress: []
+  # -- Extra egress rules, appended as-is. DNS (UDP and TCP 53 to any
+  # destination, which also covers NodeLocal DNSCache) is always allowed.
+  extraEgress: []

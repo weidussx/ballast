@@ -1,0 +1,215 @@
+{{- /*
+ValidatingAdmissionPolicies that limit what Ballast's own ServiceAccount can
+write. RBAC can't restrict a patch to fields or a create to a name, so these do.
+Each policy matches only requests made by Ballast's ServiceAccount; the webhook's
+mutation at Pod CREATE is the API server calling Ballast, not a request from it,
+so it's unaffected.
+
+One policy per resource so each type-checks against a single schema. Only fields
+present in Kubernetes 1.31 (the chart's minimum) are referenced: a field the
+schema doesn't know makes the expression fail, and failurePolicy Fail would then
+deny every request Ballast makes.
+
+If a policy wrongly denies the release patch, gated Pods stay gated (the safety
+valve uses the same patch). Set admissionPolicy.validationActions to [Audit] or
+admissionPolicy.enabled=false to back out.
+*/}}
+{{- if .Values.admissionPolicy.enabled }}
+{{- $user := include "ballast.serviceAccountUser" . }}
+{{- $ns := .Release.Namespace }}
+{{- $match := printf "request.userInfo.username == %s" (squote $user) }}
+{{- $policies := list "pods" "secrets" "leases" "webhook-config" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "ballast.fullname" . }}-pods
+  labels:
+    {{- include "ballast.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["UPDATE"]
+  matchConditions:
+    - name: ballast-service-account
+      expression: {{ $match | quote }}
+  variables:
+    - name: gate
+      expression: "'ballast.io/capacity'"
+    - name: capacityLabel
+      expression: "'ballast.io/capacity'"
+    - name: deletionCost
+      expression: "'controller.kubernetes.io/pod-deletion-cost'"
+    - name: oldGates
+      expression: "oldObject.spec.?schedulingGates.orValue([])"
+    - name: newGates
+      expression: "object.spec.?schedulingGates.orValue([])"
+    - name: oldLabels
+      expression: "oldObject.metadata.?labels.orValue({})"
+    - name: newLabels
+      expression: "object.metadata.?labels.orValue({})"
+    - name: oldAnnotations
+      expression: "oldObject.metadata.?annotations.orValue({})"
+    - name: newAnnotations
+      expression: "object.metadata.?annotations.orValue({})"
+  validations:
+    - expression: >-
+        object.spec.containers == oldObject.spec.containers &&
+        object.spec.?initContainers.orValue([]) == oldObject.spec.?initContainers.orValue([]) &&
+        object.spec.?ephemeralContainers.orValue([]) == oldObject.spec.?ephemeralContainers.orValue([])
+      message: Ballast may not change a Pod's containers, initContainers or ephemeralContainers.
+      reason: Forbidden
+    - expression: >-
+        object.spec.?tolerations.orValue([]) == oldObject.spec.?tolerations.orValue([]) &&
+        object.spec.?nodeSelector.orValue({}) == oldObject.spec.?nodeSelector.orValue({}) &&
+        object.spec.?activeDeadlineSeconds.orValue(0) == oldObject.spec.?activeDeadlineSeconds.orValue(0) &&
+        object.spec.?terminationGracePeriodSeconds.orValue(-1) == oldObject.spec.?terminationGracePeriodSeconds.orValue(-1)
+      message: Ballast may not change a Pod's tolerations, nodeSelector, activeDeadlineSeconds or terminationGracePeriodSeconds.
+      reason: Forbidden
+    - expression: >-
+        variables.newGates == variables.oldGates ||
+        variables.newGates == variables.oldGates.filter(g, g.name != variables.gate)
+      message: Ballast may only remove its own scheduling gate ballast.io/capacity.
+      reason: Forbidden
+    - expression: >-
+        (has(object.spec.affinity) == has(oldObject.spec.affinity) &&
+         (!has(object.spec.affinity) || object.spec.affinity == oldObject.spec.affinity)) ||
+        variables.oldGates.exists(g, g.name == variables.gate)
+      message: Ballast may change spec.affinity only on a Pod that carries its scheduling gate.
+      reason: Forbidden
+    - expression: >-
+        variables.newLabels.all(k, k == variables.capacityLabel ||
+          (k in variables.oldLabels && variables.oldLabels[k] == variables.newLabels[k])) &&
+        variables.oldLabels.all(k, k == variables.capacityLabel || k in variables.newLabels) &&
+        (!(variables.capacityLabel in variables.newLabels) ||
+          variables.newLabels[variables.capacityLabel] in ['pending', 'on-demand', 'spot', 'none'])
+      message: Ballast may only set the label ballast.io/capacity (pending, on-demand, spot or none).
+      reason: Forbidden
+    - expression: >-
+        variables.newAnnotations.all(k, k == variables.deletionCost ||
+          (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k])) &&
+        variables.oldAnnotations.all(k, k == variables.deletionCost || k in variables.newAnnotations) &&
+        (!(variables.deletionCost in variables.newAnnotations) ||
+          variables.newAnnotations[variables.deletionCost].matches('^-?[0-9]{1,10}$'))
+      message: Ballast may only set the annotation controller.kubernetes.io/pod-deletion-cost (an integer).
+      reason: Forbidden
+    - expression: >-
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([])
+      message: Ballast may not change a Pod's ownerReferences or finalizers.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "ballast.fullname" . }}-secrets
+  labels:
+    {{- include "ballast.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["secrets"]
+        operations: ["CREATE", "UPDATE"]
+  matchConditions:
+    - name: ballast-service-account
+      expression: {{ $match | quote }}
+  validations:
+    - expression: {{ printf "request.namespace == %s && object.metadata.name == %s" (squote $ns) (squote (include "ballast.certSecretName" .)) | quote }}
+      message: {{ printf "Ballast may only write the Secret %s/%s." $ns (include "ballast.certSecretName" .) | quote }}
+      reason: Forbidden
+    # Blocks kubernetes.io/service-account-token Secrets, which the token
+    # controller would fill with another ServiceAccount's token.
+    - expression: "!has(object.type) || object.type == 'Opaque'"
+      message: Ballast may only write Secrets of type Opaque.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "ballast.fullname" . }}-leases
+  labels:
+    {{- include "ballast.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["coordination.k8s.io"]
+        apiVersions: ["v1"]
+        resources: ["leases"]
+        operations: ["CREATE", "UPDATE"]
+  matchConditions:
+    - name: ballast-service-account
+      expression: {{ $match | quote }}
+  validations:
+    - expression: {{ printf "request.namespace == %s && object.metadata.name == %s" (squote $ns) (squote (include "ballast.leaseName" .)) | quote }}
+      message: {{ printf "Ballast may only write the Lease %s/%s." $ns (include "ballast.leaseName" .) | quote }}
+      reason: Forbidden
+---
+# RBAC already limits Ballast to its own MutatingWebhookConfiguration; this
+# limits the change to caBundle. Without it a compromised Ballast could widen
+# the rules or point clientConfig elsewhere and mutate every new Pod.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "ballast.fullname" . }}-webhook-config
+  labels:
+    {{- include "ballast.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["admissionregistration.k8s.io"]
+        apiVersions: ["v1"]
+        resources: ["mutatingwebhookconfigurations"]
+        operations: ["UPDATE"]
+  matchConditions:
+    - name: ballast-service-account
+      expression: {{ $match | quote }}
+  validations:
+    - expression: {{ printf "object.metadata.name == %s" (squote (include "ballast.webhookConfigName" .)) | quote }}
+      message: {{ printf "Ballast may only update the MutatingWebhookConfiguration %s." (include "ballast.webhookConfigName" .) | quote }}
+      reason: Forbidden
+    - expression: >-
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([])
+      message: Ballast may not change the webhook configuration's labels, annotations, ownerReferences or finalizers.
+      reason: Forbidden
+    - expression: >-
+        object.?webhooks.orValue([]).size() == oldObject.?webhooks.orValue([]).size() &&
+        object.?webhooks.orValue([]).all(w, oldObject.?webhooks.orValue([]).exists(o,
+          o.name == w.name &&
+          o.clientConfig.?url == w.clientConfig.?url &&
+          o.clientConfig.?service == w.clientConfig.?service &&
+          o.?rules == w.?rules &&
+          o.?namespaceSelector == w.?namespaceSelector &&
+          o.?objectSelector == w.?objectSelector &&
+          o.?matchConditions == w.?matchConditions &&
+          o.?failurePolicy == w.?failurePolicy &&
+          o.?matchPolicy == w.?matchPolicy &&
+          o.?sideEffects == w.?sideEffects &&
+          o.?timeoutSeconds == w.?timeoutSeconds &&
+          o.?admissionReviewVersions == w.?admissionReviewVersions &&
+          o.?reinvocationPolicy == w.?reinvocationPolicy))
+      message: Ballast may only change clientConfig.caBundle of its webhooks.
+      reason: Forbidden
+{{- range $policies }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "ballast.fullname" $ }}-{{ . }}
+  labels:
+    {{- include "ballast.labels" $ | nindent 4 }}
+spec:
+  policyName: {{ include "ballast.fullname" $ }}-{{ . }}
+  validationActions: {{ toJson $.Values.admissionPolicy.validationActions }}
+{{- end }}
+{{- end }}
