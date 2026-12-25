@@ -1,5 +1,7 @@
 # Ballast
 
+English | [简体中文](README.zh-CN.md)
+
 Ballast keeps a minimum number of a Deployment's Pods on On-Demand nodes and puts the rest on Spot.
 You add two annotations to the Pod template; Ballast makes sure that, for example, 2 of your 6
 Pods always run on On-Demand capacity, so a Spot interruption can't take the whole service down,
